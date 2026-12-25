@@ -1,0 +1,22 @@
+[
+  {"query": "we're submitting the final revision of our online replication of a judgment study tomorrow — can you go through the manuscript, supplement and reply letter and make sure there are no mistakes or inconsistencies before it goes out", "should_trigger": true},
+  {"query": "check that every number in my results section actually matches the knitted .Rmd output — i'm worried the tables and the text drifted apart after the last round of edits", "should_trigger": true},
+  {"query": "is this registered report ready to submit? do a final error check on the main manuscript and supplementary in this folder", "should_trigger": true},
+  {"query": "verify my replication manuscript against the original paper — make sure the statistics I attribute to the target article (the %s and chi-squares) are actually right", "should_trigger": true},
+  {"query": "the reply to reviewers says we made a bunch of changes — can you confirm they're all actually present in the revised manuscript", "should_trigger": true},
+  {"query": "fact-check my paper before resubmission, especially the descriptive tables, the effect sizes and CIs, and the reference list (i think two refs might have the same DOI)", "should_trigger": true},
+  {"query": "i think there's a leftover tracked change or comment somewhere in the docx and some table numbers look off vs the analysis — do a thorough pre-submission check", "should_trigger": true},
+  {"query": "do a final verification pass on the replication in this folder: manuscript, supp, and the R html in the Data analysis folder", "should_trigger": true},
+  {"query": "make sure my abstract's effect sizes match the results section and that the deviations table covers everything we changed from the preregistration", "should_trigger": true},
+  {"query": "we got a positive PCI-RR Stage 2 recommendation; before the version of record, sanity-check all the reported statistics, citations, and the response letter for errors", "should_trigger": true},
+  {"query": "write the discussion section for my replication based on these results and the original paper", "should_trigger": false},
+  {"query": "download the original article's PDF for me, here's the DOI 10.1234/example.2006.001", "should_trigger": false},
+  {"query": "convert all these .R scripts into one reproducible Rmarkdown that knits to a clean html with no errors", "should_trigger": false},
+  {"query": "review this manuscript as if you were Reviewer 2 and write up peer-review comments I can submit to the journal", "should_trigger": false},
+  {"query": "are any of the references in my bibliography retracted or from predatory journals? run a check on the DOIs", "should_trigger": false},
+  {"query": "help me run the chi-square test and compute Cramer's V with 95% CIs for this dataset in R", "should_trigger": false},
+  {"query": "do a code review of my python data-cleaning pipeline before I merge the PR", "should_trigger": false},
+  {"query": "rewrite my introduction to be denser and better positioned in the defaults literature", "should_trigger": false},
+  {"query": "summarize the key findings of this paper into a 150-word conference abstract", "should_trigger": false},
+  {"query": "reformat my manuscript to APA 7 and fix all the heading styles in Word", "should_trigger": false}
+]

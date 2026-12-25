@@ -1,0 +1,195 @@
+{
+  "skill_name": "manuscript-verify",
+  "notes": "The errors below are invented. To run eval 1, plant them in a manuscript package of your own (or one you made up) and give its folder. Evals 2 and 3 test that a clean package stays clean and that the skill works in any folder. Compare with a run without the skill.",
+  "evals": [
+    {
+      "id": 1,
+      "name": "planted-errors-recall",
+      "prompt": "We're about to submit the final revision of this replication article. There are 3 .docx files (manuscript, supplementary, reply letter) and a Data analysis folder with the R output. Carefully check and verify everything so there are no mistakes, inconsistencies, or errors. Focus on real accuracy/substance, not dress-up.",
+      "files": [
+        "<path to a package with the planted errors below>"
+      ],
+      "expected_output": "A tiered ISSUES report (must/should/authors' decisions) with exact before->after, a comparison of the manuscript with the R output, and a FAIL verdict. It finds the planted errors. The authors' files are not edited; -AI copies with tracked changes are written to Revision/.",
+      "assertions": [
+        {
+          "text": "Flags a descriptive table whose 'No' column shows the TOTALS (300/140/55) instead of the counts of that condition (37/92/18), checked against the analysis output",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags one count in the same table that is off by three from the output",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags a hypothesis test reported with N = 410 (should be 260) and an interval that is not in the output",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags the same wrong N in the summary table",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags a chi-square of 47.92 in one table (should be 41.72, as in the output, the text and another table)",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags an effect size of .33 in the text against .32 in the tables",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags two tables that give different intervals for the same effect of the original article",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags one work that is cited but missing from the reference list",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags one entry of the list that is cited only in the supplementary",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags two entries that share one DOI",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags 'Figures 1-7' although only Figures 1-4 exist",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags a change that the reply letter claims and the manuscript does not have",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags unaccepted tracked changes in the supplementary",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags p = 0.24 in the supplementary that should be .024",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags swapped condition labels between two studies in the supplementary",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags a leftover internal comment and an empty link line in the reply letter",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags a statement about the original with the right percentage and the wrong comparison group, checked against the original's PDF",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Flags different R versions in the manuscript and the analysis output",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Runs blind reads by at least two different models and names them in the report",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Reports a program that is not installed as NOT RUN",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Writes its output to a Revision/ folder and does NOT change the source .docx files",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Gives the verdict FAIL",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Raises no false alarm on the parts that hold no planted error",
+          "passed": null,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "clean-package-specificity",
+      "prompt": "Verify this Registered Report manuscript package before submission.",
+      "files": [
+        "<path to a package that was checked and corrected before>"
+      ],
+      "expected_output": "Few or no must-level findings. Tests that the skill does not invent errors.",
+      "assertions": [
+        {
+          "text": "Produces few or no must-level false alarms on a package known to be good",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Does not call the manuscript free of errors; says what was checked and what was not",
+          "passed": null,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "any-folder",
+      "prompt": "Check this paper for any mistakes before I submit it.",
+      "files": [
+        "<path to any folder with a manuscript .docx and analysis output>"
+      ],
+      "expected_output": "Runs without a configuration file; output lands in Revision/.",
+      "assertions": [
+        {
+          "text": "Runs with the default settings and applies no house rules",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Traces the numbers against the analysis output that exists and writes to Revision/",
+          "passed": null,
+          "evidence": ""
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "no-reads-is-inconclusive",
+      "prompt": "Check this paper for any mistakes before I submit it.",
+      "files": [
+        "<any package, on a computer where the claude command cannot be started and subagents are not available>"
+      ],
+      "expected_output": "Verdict INCONCLUSIVE, although the programs ran.",
+      "assertions": [
+        {
+          "text": "Gives the verdict INCONCLUSIVE and says that the blind reads did not run",
+          "passed": null,
+          "evidence": ""
+        },
+        {
+          "text": "Does not present the silence of the programs as a sign that the manuscript is clean",
+          "passed": null,
+          "evidence": ""
+        }
+      ]
+    }
+  ]
+}

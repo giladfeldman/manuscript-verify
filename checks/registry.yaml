@@ -1,0 +1,1766 @@
+# The list of checks. Each entry says what a sound manuscript looks like, how to test it, and what edit follows.
+#
+# The blind reads find most errors (references/mv-plain-reads.md). This list is the recipe for settling a finding of
+# a given kind, and the checklist of a `deep` run.
+#
+# Fields of an entry:
+#   kind            manuscript-check: a fault in the paper, which can become a tracked change.
+#                   process-rule: a rule about how the checking is done; it never becomes an edit.
+#   severity        must | should | nice
+#   optional        house-rule: a preference of some teams. Skip it unless the user's configuration names it.
+#   redline.emits   replacement | comment | none. `comment` is the honest answer whenever the right text cannot be
+#                   derived from the package: proposing words there would be inventing content.
+#   redline.anchor  the words in the document that the edit attaches to
+#   redline.change  what the replacement should be, or what the comment must say
+#   implemented_by  the program that looks for it, or `by hand`. A program that finds nothing proves nothing.
+#
+# The examples are invented; their shape is taken from errors met in real manuscripts.
+# To add a check, copy the shape of an entry and choose a new id. Never put text, names or results of a real
+# manuscript here.
+
+schema_version: 2
+
+added:
+
+  # ---------- Numbers against the analysis output ----------
+  - id: TRACE-CODE-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Every statistic/number reported in the manuscript traces to a value in the analysis output (.html/.Rmd/jamovi)."
+    detect: "Build a source-of-truth table from the knitted output; for each reported test stat/ES/CI/%/N, find the matching code value. Flag any prose number with no code match (hardcoded/divergent)."
+    example: "A test is reported with V = .52 [.44, .60]; the analysis output holds no such interval, only .49 [.40, .57]."
+    redline:
+      emits: replacement
+      anchor: "the printed statistic, in full APA form"
+      change: "the value the analysis output actually produces"
+    implemented_by: "bin/item_list.py looks the values up; row and label by hand"
+
+  - id: TRACE-DESC-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Descriptive-table cells match the analysis output cell-by-cell; reported percentages recompute on the correct denominator."
+    detect: "For each descriptive cell, recompute % = count/condition-n. If the % implies a different base (e.g. the grand total), the wrong column was pasted. Compare to the code contingency table."
+    example: "The 'No' column of a table shows 300/140/55, the total column, instead of the counts of that condition, 37/92/18."
+    redline:
+      emits: replacement
+      anchor: "the descriptive-table cell"
+      change: "the cell recomputed on the correct denominator"
+    implemented_by: "by hand"
+
+  - id: TRACE-CONSIST-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "N, df, test statistic, effect size, CI, and percentages are consistent across the text and every table that reports them."
+    detect: "Build a text↔table↔table matrix per hypothesis/measure. Any disagreement (incl. rounding that crosses a printed digit) is a finding; resolve against the analysis output."
+    example: "A table prints chi-square = 47.92 for a contrast that the text, another table and the output all give as 41.72; the text prints V = .33, the tables .32."
+    redline:
+      emits: replacement
+      anchor: "the instance contradicted by the analysis output, not whichever is in the text"
+      change: "the value the source of truth gives; comment on every other location that repeats it"
+    implemented_by: "by hand"
+
+  - id: TRACE-N-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Each test's reported N (and df) matches the analysis subset actually used for that test."
+    detect: "Confirm the N attached to each test equals the rows the code used (e.g. replication-only conditions vs full sample). df must match the contingency dimensions."
+    example: "Two tests are labelled N = 480, but the code ran them on N = 320, the two conditions of the replication only."
+    redline:
+      emits: replacement
+      anchor: "the reported N or df"
+      change: "the N/df of the subset the code actually analysed"
+    implemented_by: "by hand"
+
+  # ---------- Submission hygiene ----------
+  - id: HYGIENE-TRACKCHANGES-01
+    kind: manuscript-check
+    dimension: submission-hygiene
+    severity: must
+    statement: "Final submission files contain no unaccepted tracked changes."
+    detect: "pandoc --track-changes=all | grep '{.insertion' / '{.deletion'; or inspect word/document.xml for w:ins/w:del."
+    example: "The supplementary still holds several unaccepted insertions and deletions, one of them a changed year."
+    redline:
+      emits: comment
+      anchor: "the first unaccepted revision"
+      change: "ask the author to accept or reject all revisions before submission; a tool must not decide which"
+    implemented_by: "by hand"
+
+  - id: HYGIENE-COMMENTS-01
+    kind: manuscript-check
+    dimension: submission-hygiene
+    severity: must
+    statement: "No leftover reviewer/author comments or internal notes remain in submission files."
+    detect: "Check the docx zip for word/comments.xml; extract author+text."
+    example: "The reply letter still holds a note such as 'remember to fill in this table'."
+    redline:
+      emits: comment
+      anchor: "the commented text"
+      change: "quote the leftover comment and ask for its removal"
+    implemented_by: "by hand"
+
+  - id: HYGIENE-PLACEHOLDER-01
+    kind: manuscript-check
+    dimension: submission-hygiene
+    severity: must
+    statement: "No placeholder / TODO / blank 'link goes here' text remains."
+    detect: "Grep for empty 'can be found on:' / 'provided with the file:' lines, TODO/TBD/XXX, dangling colons with no following content."
+    example: "The reply letter has blank lines where the link to the comparison file should be."
+    redline:
+      emits: comment
+      anchor: "the placeholder text"
+      change: "state what is missing; the correct content is not knowable from the document"
+    implemented_by: "by hand"
+
+  - id: HYGIENE-XREF-01
+    kind: manuscript-check
+    dimension: submission-hygiene
+    severity: must
+    statement: "Figure & table numbering is complete and every in-text cross-reference resolves to an existing item."
+    detect: "Enumerate Figure/Table headings; compare to every 'Figure N'/'Table N' mention; flag ranges/refs that exceed what exists."
+    example: "The text says 'Figures 1-7' but only Figures 1-4 exist."
+    redline:
+      emits: comment
+      anchor: "the cross-reference, or the caption after a numbering gap"
+      change: "name the exhibit that does not exist, or the gap; renumbering is the author's call because it cascades"
+    implemented_by: "by hand"
+
+  # ---------- Reply letter ----------
+  - id: REPLY-CLAIM-01
+    kind: manuscript-check
+    dimension: reply-letter-integrity
+    severity: must
+    statement: "Every change the reply/response letter claims to have made is actually present in the current manuscript."
+    detect: "Extract each 'we changed/added/revised/clarified X' claim; verify the corresponding text/heading/table exists in the manuscript now."
+    example: "The reply says that a heading was renamed; the manuscript still has the old heading."
+    redline:
+      emits: comment
+      anchor: "the claim in the reply letter (the edit targets the LETTER, not the manuscript)"
+      change: "state which promised change is absent from the current manuscript"
+    implemented_by: "by hand"
+
+  - id: REPLY-QUOTE-01
+    kind: manuscript-check
+    dimension: reply-letter-integrity
+    severity: should
+    statement: "Passages the reply letter quotes as the revised text match the current manuscript text."
+    detect: "Diff each quoted block against the manuscript; sequential edits can leave quotes stale."
+    example: "The reply quotes a sentence that was later removed from the manuscript."
+    redline:
+      emits: replacement
+      anchor: "the stale quoted block in the letter"
+      change: "the manuscript's current text"
+    implemented_by: "by hand"
+
+  # ---------- Citations and references ----------
+  - id: CITE-XREF-01
+    kind: manuscript-check
+    dimension: citation-integrity
+    severity: must
+    statement: "Cited↔listed bijection: every in-text citation has a reference-list entry and every entry is cited."
+    detect: "Extract in-text (Author, Year) cites and the reference list; diff both directions. Missing entry = must-fix; orphan entry = move/remove (may belong in supplement)."
+    example: "One work is cited but missing from the list; another is listed but cited only in the supplementary."
+    redline:
+      emits: comment
+      anchor: "the in-text citation, or the orphan entry"
+      change: "name the missing entry or the uncited one; a tool must not author a reference"
+    implemented_by: "engine/tools/cites_citelink.py (citelink); by hand when it is not installed"
+
+  - id: CITE-DUP-01
+    kind: manuscript-check
+    dimension: citation-integrity
+    severity: must
+    statement: "No two references share the same DOI (copy-paste/transposition)."
+    detect: "Extract all DOIs from the reference list; report any DOI used by >1 entry; verify each against the cited work."
+    example: "Two entries by the same first author carry the same DOI, copied from one to the other."
+    redline:
+      emits: replacement
+      anchor: "the wrong DOI string"
+      change: "the DOI that resolves to the cited work; comment instead if it cannot be resolved"
+    implemented_by: "by hand"
+
+  # ---------- The original article, and numbers (continued) ----------
+  - id: TARGET-FIDELITY-01
+    kind: manuscript-check
+    dimension: citation-integrity
+    severity: must
+    statement: "Every statistic and claim attributed to the original article matches the original PDF, including the exact comparison-group labels."
+    detect: "For each 'Original found X% / χ²=Y / N=Z' statement, locate it in the target PDF and compare values AND the group description."
+    example: "The manuscript compares '35%' with 'those who would not act'; the original compares it with 'those who thought that people should not act'. The number is right and the group is wrong."
+    redline:
+      emits: replacement
+      anchor: "the statistic or group label attributed to the original"
+      change: "the original article's own value and its exact comparison-group wording"
+    implemented_by: "by hand"
+
+  - id: TRACE-RELIABILITY-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Reported reliability coefficients (Cronbach's alpha, omega) match the code and the manuscript's own reliability table."
+    detect: "Recompute with psych::alpha (mind check.keys for reverse-scored items); compare to the reported value AND any reliability table in the manuscript."
+    example: "The Method reports alpha = .21; the code and the manuscript's own reliability table give .92."
+    redline:
+      emits: replacement
+      anchor: "the reported coefficient"
+      change: "the recomputed coefficient"
+    implemented_by: "by hand"
+
+  - id: TRACE-CILEVEL-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: should
+    statement: "Each reported CI's level (90% vs 95%) and sidedness match the computed CI; effect-size CI conventions are respected (not mis-flagged)."
+    detect: "Check the CI-level label against the code's ci= setting. Note effectsize::eta_squared/cohens_f return ONE-SIDED CIs (upper=1.00) and cramers_v returns the ADJUSTED V; treat a convention difference as a convention note, a mislabeled level as a finding."
+    example: "The Abstract labels [.10, .24] as a 90% interval; a table gives the same bounds as a 95% interval."
+    redline:
+      emits: replacement
+      anchor: "the CI level label"
+      change: "the level the statistic actually takes -- 90% for an F-derived, zero-bounded effect size, 95% for a signed one"
+    implemented_by: "by hand"
+
+  - id: PREREG-SIM-LEAK-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "No manuscript statistic matches the prereg's SIMULATED-results placeholders (RR-style preregs)."
+    detect: "Grep every manuscript test stat against the prereg's simulated-results section; sanity-check each df against the real model (a df matching no real design is the fingerprint)."
+    example: "Some cells of an ANOVA table still carry F(1, 196) from the simulated data; the real analysis has 512 residual degrees of freedom."
+    redline:
+      emits: replacement
+      anchor: "the leaked statistic"
+      change: "the value recomputed on the collected data; the comment must name the simulated file it reproduces, because that is the proof"
+    implemented_by: "by hand"
+
+  - id: TRACE-SEED-01
+    kind: manuscript-check
+    dimension: reproducibility
+    severity: must
+    statement: "Every stochastic output feeding a reported value (bootstrap CI, MCMC BF, simulation) is seeded."
+    detect: "Locate bootstrap/MCMC/sim calls without a preceding set.seed; knit twice and diff, or compare manuscript values to a fresh knit."
+    example: "Bootstrap intervals for d change at every run, and those in the manuscript match no current output."
+    redline:
+      emits: comment
+      anchor: "the reported value (the FIX is in the .Rmd, not the manuscript)"
+      change: "state that the value is not reproducible until the call is seeded"
+    implemented_by: "by hand"
+
+  - id: TRACE-BF-MODEL-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Each summary-table statistic was produced by the model/variable the row describes."
+    detect: "Read the producing chunk's model FORMULA (not just the value); copy-pasted chunks often keep the previous DV/condition variable."
+    example: "A Bayes factor in the row for all five conditions was computed on a two-condition variable, because the code was copied and one name was not changed."
+    redline:
+      emits: replacement
+      anchor: "the summary-table statistic"
+      change: "the value from the model the row describes"
+    implemented_by: "by hand"
+
+  - id: TRACE-SUPPRESSED-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "No reported value depends on a model call that is assigned but never printed in the output."
+    detect: "Grep 'obj <- model(' with no later print(obj)/obj line; such values cannot be verified from the knit."
+    example: "A mediation model is stored in an object that is never printed, so its b, SE and p cannot be checked in the output."
+    redline:
+      emits: comment
+      anchor: "the reported value"
+      change: "state that the producing object is never printed, so the number cannot be verified from the knit"
+    implemented_by: "by hand"
+
+  - id: REPRO-EXTERNAL-TOOL-01
+    kind: manuscript-check
+    dimension: reproducibility
+    severity: must
+    statement: "Claims computed in external tools (web apps) are recreated in seeded code, and the claim's N matches the analysis actually run."
+    detect: "Methods mentions an online tool with no matching code section; compare the claimed N to the n of the analysis it covers."
+    example: "A power analysis from a web app (N = 900) has no code, and the analysis it covers ran on n = 410."
+    redline:
+      emits: comment
+      anchor: "the claim citing the external tool"
+      change: "state the mismatch between the claimed N and the analysis it covers"
+    implemented_by: "by hand"
+
+  - id: TRACE-UNREPORTED-SIG-01
+    kind: manuscript-check
+    dimension: completeness
+    severity: must
+    statement: "Every computed significant effect (post-hocs, interactions, extension DVs) is reported or its omission justified."
+    detect: "Scan all output tables for p<.05 and trace each to the prose; especially critical in papers concluding across-the-board nulls."
+    example: "A post-hoc comparison (p = .021) and an interaction (p = .038) are in the output but not in a paper that concludes 'no support anywhere'."
+    redline:
+      emits: replacement
+      anchor: "the last substantive paragraph of the Results"
+      change: "INSERT the missing result, every number quoted to the reference row it came from, and name no factor the reference file does not carry"
+    implemented_by: "by hand"
+
+  - id: CITE-YEAR-01
+    kind: manuscript-check
+    dimension: citation-integrity
+    severity: should
+    statement: "In-text citation years match the reference list and the cited work."
+    detect: "Diff every in-text (Author, Year) against the list; check list year against the work itself for key citations."
+    example: "The text cites 2017, the reference list and the article itself say 2023."
+    redline:
+      emits: replacement
+      anchor: "the in-text year"
+      change: "the year of the work itself, after checking the work rather than the reference list"
+    implemented_by: "engine/tools/cites_citelink.py (citelink); by hand when it is not installed"
+
+  # ---------- Where a number comes from, and how findings are reported ----------
+  - id: PROV-SOT-01
+    kind: process-rule
+    dimension: provenance
+    severity: must
+    statement: "The analysis output used as source of truth is provenance-VERIFIED (attested hashes of .Rmd + data + output still match) before any number is drawn from it."
+    detect: "Classify VERIFIED / UNVERIFIED / NONE. UNVERIFIED or NONE => no PASS/FAIL verdict for any numeric phase; rebuild the analysis from the raw data (references/code-standard.md) or report INCONCLUSIVE. Existence of a knitted file is NOT provenance."
+    example: "A report regenerated months earlier by an unknown process was called 'not authoritative' and then used as the source of truth anyway."
+    redline:
+      emits: none
+
+  - id: PROV-INTERACTIVE-01
+    kind: process-rule
+    dimension: provenance
+    severity: must
+    statement: "If the analysis was run interactively (data hand-loaded in RStudio/jamovi), every reported number is RECOMPUTED from raw data rather than audited against the existing output."
+    detect: "Ask whether the code was run interactively; suspect it when a script's read_sav()/read.csv() path is inconsistent with the data files actually present. A load path in an interactively-run script is vestigial - it records what someone typed, not what was in memory."
+    example: "The data were loaded by hand, so the load line in the script cannot show which data file an analysis used."
+    redline:
+      emits: none
+
+  - id: PROV-PERNUMBER-01
+    kind: process-rule
+    dimension: provenance
+    severity: must
+    statement: "Provenance is established PER NUMBER; a single manuscript may carry several sources at once."
+    detect: "Where a simulated/random prereg dataset exists, recompute each reported statistic on BOTH it and the real data. Which dataset a number reproduces IS its provenance; an exact match to the simulated set is proof of a leak."
+    example: "The reliabilities in the Method reproduce the simulated pre-registration data to three decimals, those in a later table reproduce the real data. That is why the manuscript contradicts itself."
+    redline:
+      emits: none
+
+  - id: QUOTE-VERIFY-01
+    kind: process-rule
+    dimension: report-integrity
+    severity: must
+    statement: "Every string quoted in a findings report re-extracts verbatim from the file it is attributed to; locators are human-navigable."
+    detect: "Re-extract each quote fresh from the named source and require an exact match. A quote that fails is DELETED, not hedged. Never cite line numbers from an intermediate text extraction."
+    example: "A checker called a quoted statistic absent and therefore invented. It was present: the search had printed only its first three matches. A 'not found' needs the same care as a 'found'; cut-off output is not evidence of absence."
+    redline:
+      emits: none
+
+  - id: CODE-COMMENT-ACCURACY-01
+    kind: manuscript-check
+    dimension: reproducibility
+    severity: should
+    statement: "Comments, headers and docstrings in the delivered analysis code accurately describe what the adjacent code does."
+    detect: "Diff each comment's assertion against actual behaviour (which file is loaded, which subset filtered, which test run). Stale comments are findings and are corrected in the rebuilt code. Authored narrative is never evidence - a person updates the line that must RUN and leaves the sentence describing it."
+    example: "Scripts headed 'using the random dataset' may or may not still do so; the heading is no evidence either way."
+    redline:
+      emits: replacement
+      anchor: "the stale comment in the delivered code"
+      change: "a comment describing what the adjacent code does"
+    implemented_by: "by hand"
+
+  - id: MECHANISM-TESTED-01
+    kind: process-rule
+    dimension: report-integrity
+    severity: must
+    statement: "Each finding states the MECHANISM by which the wrong value arose, and that mechanism is itself tested - not merely asserted."
+    detect: "For every proposed cause, run the check that would falsify it. A right conclusion with a wrong mechanism sends authors to fix the wrong thing and conceals the true error class."
+    example: "A report blamed wrong reliabilities on missing reverse coding. One command showed that no item correlated negatively, so reverse coding could not matter; the values came from the simulated data."
+    redline:
+      emits: none
+
+  - id: PROBE-TYPED-01
+    kind: process-rule
+    dimension: report-integrity
+    severity: must
+    statement: "Probes parse the native format into typed structures and assert on typed nodes - never on ambiguous substrings."
+    detect: "For OOXML/XML/HTML use a real parser (pandoc, python-docx, lxml with local-name()). Every probe ships a NEGATIVE fixture containing a collision string; sanity-check any count feeding a claim against 1-2 actual hits."
+    example: "Counting the string '<w:ins' in a Word file gave dozens of tracked changes; the true count was 0, because the string also matches the table-border elements <w:insideH> and <w:insideV>."
+    redline:
+      emits: none
+
+  - id: STAT-CI-CONTAINS-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: must
+    statement: "Every reported point estimate lies inside its own reported confidence interval."
+    detect: "Parse each 'stat = v ... CI [lo, hi]' triple and assert lo <= v <= hi. Purely mechanical, no judgment, no false positives possible - a violation is arithmetically impossible and therefore always a real defect."
+    example: "r(150) = .20 is printed with 95% CI [-.55, -.35]: a positive estimate with a wholly negative interval. The value was pasted from another cell."
+    redline:
+      emits: replacement
+      anchor: "the whole estimate-and-interval triple, so the two cannot be corrected apart"
+      change: "the estimate and the interval that belong together"
+    implemented_by: "by hand"
+
+  # ---------- Consistency, rebuilt documents, and the checkers themselves ----------
+  - id: REBUILD-CONTENT-01
+    kind: manuscript-check
+    dimension: consistency
+    severity: must
+    statement: "A regenerated document contains every section, table and declaration of the document it replaces, or each gap is individually adjudicated and recorded."
+    detect: "Run `python assets/stage_compare.py OLD.docx NEW.docx out.html` and read every removed passage. Give each source paragraph a verdict and decide on every missing or partly missing one in writing. Map every table caption of the source to a table of the rebuild by hand (`engine/tools/exhibits.py --source --inventory`); an unmapped source table is a failure."
+    example: "A rebuilt manuscript passed every check of its numbers although it had lost the front matter, several tables and the definitions of the hypotheses that its own Results referred to."
+    redline:
+      emits: comment
+      anchor: "the heading of the section the content was lost from"
+      change: "list what the source document has and this one does not"
+    implemented_by: "by hand"
+
+  - id: HYP-STATED-01
+    kind: manuscript-check
+    dimension: consistency
+    severity: must
+    statement: "Every hypothesis the Results refer to is stated somewhere in the document, and every hypothesis stated is tested."
+    detect: "Extract every 'Hypothesis <id>' reference from the Results and every hypothesis definition from the Introduction/table; assert a bijection. In a reproducible manuscript, route references through a lookup that fails on an unknown id."
+    example: "A rebuild dropped the table of hypotheses, so the Results referred to Hypotheses 5 and 6 with nothing stating them. Check the submitted version before you blame the authors for such a gap."
+    redline:
+      emits: comment
+      anchor: "the first reference to the unstated hypothesis"
+      change: "state that nothing in the document declares it"
+    implemented_by: "by hand"
+
+  - id: DERIVED-CLASS-01
+    kind: manuscript-check
+    dimension: consistency
+    severity: must
+    statement: "Every derived classification (replication outcome, interpretation column, supported/not-supported verdict) is recomputed from the reported statistics rather than read off the manuscript."
+    detect: "Implement the stated criterion as a function and apply it to the reported estimate, interval and p. Compare with the printed label. Supply direction separately for unsigned effect sizes, and match CI levels before comparing interval widths."
+    example: "A comparison table says 'consistent' where the criterion that the manuscript itself names (such as LeBel et al., 2019) gives another outcome. Every number is right, so tracing the numbers shows nothing."
+    redline:
+      emits: replacement
+      anchor: "the printed classification label"
+      change: "the label the manuscript's own stated criterion produces from its own reported statistics"
+    implemented_by: "by hand"
+
+  - id: CHECKER-REGRESSION-01
+    kind: process-rule
+    dimension: self-verification
+    severity: must
+    statement: "After any change to extraction, matching, tolerance, a stop-list or a precedence rule, the checker is re-run against the previous document and the findings are diffed; a disappearance is a defect until proven otherwise."
+    detect: "Keep the prior findings JSON. Re-run and diff. Any withdrawn finding must be adjudicated in writing. A backstop that withdraws findings must be at least as strict as the finding it removes."
+    example: "A filter added to suppress false alarms also removed a real wrong-year citation, because the surname occurred in one entry and the year in another, unrelated one."
+    redline:
+      emits: none
+
+  - id: CI-LEVEL-AMBIGUOUS-01
+    kind: process-rule
+    dimension: numbers-trace
+    severity: should
+    statement: "An interval consistent with BOTH the correct and the incorrect CI level at the printed precision is not a defect."
+    detect: "Compute the interval at both levels. Report WRONG_CI_LEVEL only when the printed bounds match the wrong level AND NOT the right one. When both match, record the ambiguity as a match with a note."
+    example: "'eta2 = .003, 90% CI [0, .02]' was counted as an error; for so small an effect the 90% and the 95% interval are the same at two decimals."
+    redline:
+      emits: none
+
+  - id: CI-BOUND-ZERO-01
+    kind: process-rule
+    dimension: numbers-trace
+    severity: should
+    statement: "A confidence-interval bound printed as a bare integer is compared at the precision of the interval's other bounds, not at zero decimals."
+    detect: "dec('0') is 0, so a naive tolerance is +/-0.5 and the lower-bound half of every '[0, .05]' test is vacuous. Compare integer-printed CI bounds at two decimals."
+    example: "The lower bound of every interval printed as '[0, .xx]' was in effect not checked."
+    redline:
+      emits: none
+
+  # ---------- Statistics, writing and design ----------
+  - id: STAT-ES-FORMULA-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: must
+    statement: "Each effect size follows the same formula throughout; a value inconsistent with the test statistic printed beside it is a transcription error."
+    detect: "Recompute each ES from its own test statistic and N. SPSS paired-samples d with /ES STANDARDIZER(SD) is d = t/sqrt(N); if one side of a paragraph follows the formula and the other does not, one of them is wrong."
+    example: "t(63) = 6.40, d = 1.10 stands beside a correct t(63) = 8.80, d = 1.10. The first should be 6.40/sqrt(64) = 0.80."
+    redline:
+      emits: replacement
+      anchor: "the effect size together with the test statistic it belongs to"
+      change: "the effect size recomputed from that statistic"
+    implemented_by: "engine/tools/stats_effectcheck.py (effectcheck); by hand when it is not installed"
+
+  - id: TRACE-MARGINAL-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Reported main-effect marginal means reconcile with the cell means the same paper reports."
+    detect: "For a 2x2 within-subjects design the marginal of A1 is (M_A1B1 + M_A1B2)/2. Recompute every headline marginal from the printed cells."
+    example: "A marginal that does not average its own cells means either the marginal or a cell was typed rather than read off the model."
+    redline:
+      emits: replacement
+      anchor: "the marginal mean"
+      change: "the mean recomputed from the reported cells, or read off the model"
+    implemented_by: "by hand"
+
+  - id: STAT-DF-DESIGN-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: must
+    statement: "Degrees of freedom match the design as the Method describes it."
+    detect: "Within-subjects ANOVA: df1 = k - 1, df2 = (N - 1)(k - 1) per term. One-way between-subjects on two conditions: df = (1, N - 2). Fractional df indicate a Welch correction and must be reported as such. A df matching no term of the stated design usually means an exclusion was applied to one analysis and not another."
+    example: "F(1, 150) is printed several times, where 150 is the group size and not the residual df."
+    redline:
+      emits: replacement
+      anchor: "the df inside the reported statistic"
+      change: "the df of the fitted model"
+    implemented_by: "by hand"
+
+  - id: STAT-2ITEM-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "Two-item scales report a Spearman-Brown corrected coefficient, not Cronbach's alpha."
+    detect: "List every scale with its item count; at k = 2 alpha understates reliability and the corrected coefficient is the appropriate statistic."
+    example: "A two-item measure with alpha = .58 is not comparable with the longer scales beside it."
+    redline:
+      emits: comment
+      anchor: "the reported alpha for the two-item scale"
+      change: "ask for the Spearman-Brown corrected coefficient; it cannot be computed without the item data"
+    implemented_by: "by hand"
+
+  - id: CONSIST-RENAME-01
+    kind: manuscript-check
+    dimension: consistency
+    severity: should
+    statement: "Every variable, condition and scale keeps one name from Method through Results, tables and Discussion."
+    detect: "Build the set of named variables and conditions per section and diff. A name appearing only in Results, or only in Method, is either a rename or a dropped measure."
+    example: "A condition introduced as 'high effort' and analysed as 'Group B' leaves the reader unable to connect the two."
+    redline:
+      emits: replacement
+      anchor: "the divergent name"
+      change: "the name used in the Method, which is where the reader meets it first"
+    implemented_by: "by hand"
+
+  - id: STRUCT-FOOTNOTE-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "Every numbered footnote marker has a footnote, and every footnote a marker."
+    detect: "Extract the markers from the body and the entries from the notes part, then check both directions. A .docx keeps its footnotes in word/footnotes.xml, which most text extractions leave out."
+    example: "A footnote deleted during revision leaves its marker behind, or the reverse."
+    redline:
+      emits: comment
+      anchor: "the orphan marker, or the text the missing note attaches to"
+      change: "name which side is missing"
+    implemented_by: "by hand"
+
+  - id: FIG-CAPTION-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "Figure captions describe the figure shown, and the error bars the caption names are the error bars plotted."
+    detect: "Compare each caption against its figure AND against the plotting code. '1 SE' and '95% CI' bars differ by roughly a factor of two and are the most common mismatch; the picture cannot settle it, the code can."
+    example: "A caption reading '95% CI' over bars the code produced with stat_summary's default standard error."
+    redline:
+      emits: replacement
+      anchor: "the interval description inside the caption"
+      change: "what the plotting code actually draws"
+    implemented_by: "by hand"
+
+  - id: WRITE-CAUSAL-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: must
+    statement: "Causal verbs appear only where the design licenses a causal claim."
+    detect: "Look for caused / led to / resulted in / due to / because of / drives / produced / affects / influences / impacts, and for 'shifted' and 'changed' outside a within-subjects or longitudinal design. Whether such a verb is allowed depends on the design, which a program cannot determine: report candidates with their sentence and never assert them. `engine/tools/coherence.py --causal` lists them (COH-CAUSAL-01, off by default for this reason)."
+    example: "A cross-sectional association described as 'X increased Y'."
+    redline:
+      emits: comment
+      anchor: "the causal verb, with its sentence quoted in the comment"
+      change: "ask whether the sentence describes a manipulated contrast, and offer the associational phrasing as an alternative -- never as a replacement"
+    implemented_by: "by hand"
+
+  - id: REPEVAL-CROSSTEST-01
+    kind: manuscript-check
+    dimension: replication-evaluation
+    severity: must
+    statement: "A claim that two effect sizes from independent samples differ is backed by an inferential cross-study test, and unsigned effect sizes are not compared as though signed."
+    detect: "Find every original-versus-replication comparison. A difference in point estimates, or non-overlapping intervals read by eye, is not a test. An eta-squared difference is not a Cohen's d and CANNOT EXPRESS A REVERSAL -- direction has to be carried separately. Interval widths at different confidence levels are not comparable at all."
+    example: "An unsigned eta-squared made a reversed effect look merely smaller."
+    redline:
+      emits: comment
+      anchor: "the comparative claim"
+      change: "name the test that is missing, or the level mismatch that makes the comparison invalid"
+    implemented_by: "by hand"
+
+  - id: WRITE-NULL-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: must
+    statement: "No claim that an effect is absent rests on a non-significant p alone."
+    detect: "Find 'no effect' / 'did not differ' / 'no evidence of' / 'failed to replicate' and check for an accompanying equivalence test (TOST) or a Bayes factor with its prior stated. Absence of evidence is not evidence of absence, and a null-heavy paper is exactly where it matters most."
+    example: "A paper concludes that there is no effect anywhere, without an equivalence test, while two computed effects went unreported."
+    redline:
+      emits: comment
+      anchor: "the absence claim"
+      change: "ask for an equivalence test or a Bayes factor before the claim stands"
+    implemented_by: "by hand"
+
+  - id: WRITE-INTERACTION-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: should
+    statement: "An effect found only in an interaction is not restated as a main effect."
+    detect: "Trace every Discussion claim back to the test that supports it. A conditional effect described unconditionally is the common form."
+    example: "'X increases Y' where the analysis found X increases Y only at one level of Z."
+    redline:
+      emits: comment
+      anchor: "the unconditional claim in the Discussion"
+      change: "name the moderator the effect is conditional on"
+    implemented_by: "by hand"
+
+  - id: STAT-SIGLANG-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: should
+    statement: "No 'marginally significant', 'approached significance' or 'trended toward'."
+    detect: "Grep the phrases. The difference between p = .052 and p = .048 is nothing, and this language converts it into a result."
+    example: "'The effect approached significance (p = .06)'."
+    redline:
+      emits: comment
+      anchor: "the phrase"
+      change: "ask for the exact p alongside the effect size and its interval, and let those carry the interpretation"
+    implemented_by: "by hand"
+
+  - id: POWER-POSTHOC-01
+    kind: manuscript-check
+    dimension: design-power
+    severity: should
+    statement: "No post-hoc (observed) power analysis, and no '50 per cell' rule offered as a sample-size justification."
+    detect: "Observed power is a monotone function of the p value already reported, so it adds nothing. The informative substitute is a sensitivity analysis: the smallest effect detectable at the achieved N and 95% power."
+    example: "'Observed power was .38, suggesting that we were underpowered' only restates p."
+    redline:
+      emits: comment
+      anchor: "the power statement"
+      change: "ask for a sensitivity analysis at the achieved N"
+    implemented_by: "by hand"
+
+  - id: STAT-MANIPCHECK-01
+    kind: manuscript-check
+    dimension: completeness
+    severity: should
+    statement: "Manipulation checks and attention checks are reported, or their absence is stated as a limitation."
+    detect: "Method describes a manipulation but Results report no check on it; or an online sample carries no attention check and no note of its absence."
+    example: "An online replication with neither reported and neither mentioned."
+    redline:
+      emits: comment
+      anchor: "the manipulation description in the Method"
+      change: "ask for the check, or for the limitation"
+    implemented_by: "by hand"
+
+  - id: STRUCT-DISCLOSURE-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "The paper states that it reports all measures, conditions and exclusions, and that it reports every analysis it ran."
+    detect: "Grep for the two standard disclosure sentences. Their absence is not evidence of undisclosed flexibility; their presence is what lets a reader rule it out."
+    example: "Neither sentence present in a paper with several collected-but-unreported measures."
+    redline:
+      emits: comment
+      anchor: "the end of the Method's participants or measures subsection"
+      change: "ask for the two disclosure sentences"
+    implemented_by: "by hand"
+
+  - id: CONVERGENCE-01
+    kind: process-rule
+    dimension: report-integrity
+    severity: should
+    statement: "A finding reached independently by two paths that share no code is named as convergent, and the convergence is stated in the finding itself."
+    detect: "Pair each finding made by hand or by a read with each finding of a program by the place it refers to. Convergence in reverse is a prompt to read again: a program flagged something that the reads missed."
+    example: "A read and effectcheck point at the same d; the number look-up and the coherence check point at the same statistic."
+    redline:
+      emits: none
+
+  # ---------- Sources, reproduction and pre-registration ----------
+  - id: PROV-TARGETPDF-01
+    kind: process-rule
+    dimension: provenance
+    severity: must
+    statement: "A target-article or comparison PDF used as ground truth is verified to BE the paper it claims to be, before any fidelity check trusts it."
+    detect: "Extract the fetched PDF's own printed title and DOI from its first page, and its own reference list's first-author surnames; assert they match the paper the manuscript cites. Do this independently of filename, cache metadata, or any stem-to-DOI mapping. A cache index entry and a clean text layer are not evidence of identity."
+    example: "A download tool served an unrelated engineering paper under the DOI of a psychology article, with correct-looking index data. Its reference list shared no author with the right one."
+    redline:
+      emits: none
+
+  - id: PROV-TRANSCRIBE-01
+    kind: process-rule
+    dimension: provenance
+    severity: must
+    statement: "A numeric table transcribed from a source PDF by hand or by one AI pass is checked against the PDF's own text layer, and rendered where the text layer cannot confirm it, BEFORE it is used as a comparison value."
+    detect: "Extract every number from the transcription and assert each appears in a `pdftotext` dump of the source page -- writing that dump to a file and asserting it is non-empty first, since an empty extraction reads exactly like 'all values missing'. For anything unconfirmed, or any column-fragmented table, rasterize the page (pdftoppm -r 200) and read it."
+    example: "A table transcribed by a model needed several corrections by hand, such as 4.25 for a printed 4.72 and N = 81 for 84, because text extraction prints columns as runs of bare values and values were matched to the wrong row."
+    redline:
+      emits: none
+
+  - id: PROV-GLYPH-01
+    kind: process-rule
+    dimension: provenance
+    severity: must
+    statement: "Before concluding a statistic is ABSENT from a source document, the page is rasterized and read directly."
+    detect: "A text-extraction pipeline can transliterate or drop statistical glyphs (chi, beta, eta, >=, <=, +/-) silently. Compare a direct extraction against any cached or 'optimized' path for the same page; if they differ on glyphs, or if a claimed-absent value cannot be found by plain search, rasterize (pdftoppm -r 300) and look. NEVER adjudicate a tool's defect using that same tool: 'the extractor cannot see it' is not 'it is not there'."
+    example: "Two text extractors found no partial eta-squared, and it was filed as 'never reported'. The rendered page printed it plainly; the text layer had lost it, together with several p values and interval labels."
+    redline:
+      emits: none
+
+  - id: REPRO-TWOPATH-01
+    kind: process-rule
+    dimension: reproducibility
+    severity: must
+    statement: "Reproduction of a manuscript's headline analyses runs two independent code paths, and requires their agreement before either is trusted as source of truth."
+    detect: "Where the manuscript ships non-R analysis code (.sps, .do, .omv, .jasp), reproduce BOTH via the converter-generated Rmd AND via a hand-written script (e.g. jmv) that reruns the same tests without the converter. Every reported statistic must appear in both; a value present in only one path is a signal to investigate, not to pick a winner. Skip conversion entirely when the analysis is already R/Rmd -- knit it."
+    example: "A converter mistranslated a within-subjects factor of an SPSS command into a descriptives call. The second path caught it, because a value of the converted script had no counterpart in it."
+    redline:
+      emits: none
+
+  - id: TRACE-TOLERANCE-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: should
+    statement: "A reported number is flagged against its independent reproduction only past a STATED numeric tolerance."
+    detect: "Flag a difference above 0.005 in raw effect-size units, or above 0.01 for alpha, p, partial eta-squared or d. Below that it is rounding. Without a stated tolerance the report either drowns in rounding noise or lets a real copying error through as 'close enough'."
+    example: "The same check without a stated tolerance produced both faults in one review."
+    redline:
+      emits: replacement
+      anchor: "the reported value that exceeds tolerance"
+      change: "the reproduced value, with the size of the discrepancy stated in the comment"
+    implemented_by: "by hand"
+
+  - id: PREREG-OSF-UNDISCLOSED-01
+    kind: manuscript-check
+    dimension: prereg-transparency
+    severity: should
+    statement: "A manuscript's claim that a study was NOT pre-registered is checked against the OSF project's Registrations tab and Wiki before it is accepted."
+    detect: "Open the OSF project linked from the availability statement -- not only links labelled 'pre-registration' -- and check the Registrations tab and the Wiki even when the text says none exists. If a registration is there, run the full adherence check and flag the statement; if genuinely none, confirm the disclosure sentence is present instead."
+    example: "The authors registered the study later and did not update the sentence 'not pre-registered'; the text alone cannot show that."
+    redline:
+      emits: comment
+      anchor: "the 'not pre-registered' statement"
+      change: "ask the author to confirm the OSF Registrations tab and Wiki hold no registration, or to cite the one that is there"
+    implemented_by: "by hand"
+
+  - id: PREREG-DIRECTION-01
+    kind: manuscript-check
+    dimension: prereg-transparency
+    severity: should
+    statement: "A hypothesis pre-registered directionally is tested one-tailed and described directionally; one phrased non-directionally is not silently presented as a directional prediction."
+    detect: "For each hypothesis compare the pre-registration's directionality (an explicit higher/lower/increase/decrease versus a bare 'will differ') against the manuscript's phrasing AND the sidedness of the test reported. Either mismatch is an undocumented deviation."
+    example: "A pre-registration states H1 as 'the groups will differ'; the manuscript reports 'we predicted X would be higher than Y' with a one-tailed p. Both the direction and the tail were added after the data."
+    redline:
+      emits: comment
+      anchor: "the hypothesis statement, or the test whose sidedness disagrees with it"
+      change: "ask the author to reconcile the pre-registered wording with the reported prediction and the tail of the test"
+    implemented_by: "by hand"
+
+  - id: STAT-CHISQ-ES-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "A chi-square test's effect size matches its design: phi for 2x2, Cramer's V for a larger table, Cohen's w for goodness-of-fit."
+    detect: "Infer the table's shape from df and the variables involved (df = 1 with two categorical variables => 2x2; df > 1 with two variables => larger; one variable against a theoretical distribution => goodness-of-fit). phi and Cramer's V coincide numerically ONLY in the 2x2 case, so a V computed on a larger table with the wrong min(r-1, c-1) denominator is a different error from mislabelling phi as V."
+    example: "The association in a 3x4 table is reported as 'phi = .27'. phi is undefined outside 2x2; the right statistic is Cramer's V with df_min = 2."
+    redline:
+      emits: replacement
+      anchor: "the effect-size label and value beside the chi-square test"
+      change: "the effect size the table's actual design calls for"
+    implemented_by: "by hand"
+
+  - id: STAT-D-SIGN-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "Cohen's d carries the sign of the t it was computed from, and a positive d means the direction the prose claims."
+    detect: "For every (t, d) pair assert sign(d) == sign(t), allowing for any stated reverse-coding; then confirm the sentence's directional claim matches the condition the positive sign refers to. An unsigned or wrongly-signed d cannot express a reversal -- the same failure as comparing unsigned eta-squareds (REPEVAL-CROSSTEST-01)."
+    example: "A paragraph predicts that the intervention group scores higher and reports t(118) = -2.31, d = 0.42. The sign, the statistic and the prose cannot all be right."
+    redline:
+      emits: comment
+      anchor: "the t statistic and the d reported together"
+      change: "ask which condition the positive sign refers to, since the sign, the statistic and the prose currently disagree"
+    implemented_by: "by hand"
+
+  - id: STAT-LOWALPHA-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "A reliability below .60 on a scale used in a confirmatory test is raised, independently of whether the value matches the code."
+    detect: "List every scale with its reported alpha and item count. Flag any verified alpha < .60 carrying a confirmatory claim with no caveat and no robustness check. This is NOT TRACE-RELIABILITY-01: the value can agree with the code perfectly and still be too low to support the conclusion resting on it."
+    example: "A two-item index with alpha = .41 is used in a confirmatory analysis with no mention of its reliability. The number matches the code exactly."
+    redline:
+      emits: comment
+      anchor: "the reported reliability coefficient"
+      change: "ask for the low reliability to be acknowledged as a limitation, or for the Spearman-Brown coefficient if the scale has two items (STAT-2ITEM-01)"
+    implemented_by: "by hand"
+
+  - id: TRACE-METHOD-CHANGE-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "When an analysis method, formula or model changes during revision, EVERY artifact is swept for the superseded values -- main text, abstract, supplementary, and the reply letter -- not only the primary table."
+    detect: "Search all final documents for the former effect-size values, the old required-N, multiplier constants, superseded filenames and package names; reconcile each hit against the current knit. Treat the revised output as the sole source of truth, and distinguish explicitly any historical pre-registered calculation that must still be reported as history."
+    example: "A new effect-size method updated the main comparison table; the Abstract, a supplementary power table and the reply letter still quoted the old values and the old required N."
+    redline:
+      emits: replacement
+      anchor: "the stale value carried over from the superseded method"
+      change: "the value from the revised analysis, applied consistently across every document in the package"
+    implemented_by: "by hand"
+
+  - id: REDLINE-CELL-SCOPE-01
+    kind: process-rule
+    dimension: self-verification
+    severity: must
+    statement: "A correction inside a table cell is applied as a cell-scoped edit, never as a document-wide replacement of a short numeric token."
+    detect: "Point the edit at the specific cell, never at a bare number such as '27' or '.27'. Afterwards open the copy with all changes accepted and read the whole row, to confirm that no other cell changed. The same holds for a paragraph: rebuilding it from its text alone destroys everything in it that is not text."
+    example: "Replacing a short number everywhere in the document would have changed an unrelated .27 in the same table. An early version of redline.py rebuilt whole paragraphs from their text and lost a figure and a footnote mark while it reported success."
+    redline:
+      emits: none
+
+  - id: REPORT-AI-DISCLOSURE-01
+    kind: process-rule
+    dimension: report-integrity
+    severity: must
+    statement: "An AI-produced verification report, review letter or reproducibility audit says so near the top, names the tool and package versions behind any claimed re-execution, and states plainly which steps were skipped or failed."
+    detect: "Check that the first section says so and names versions (R, packages, pandoc, any converter) and not only 'AI-assisted'; and that every skipped or failed step is stated. PREREG-AI-01 is about the paper's own disclosure; this rule is about the report's."
+    example: "A review's conversion, recomputation and comparison were all done by an AI and never disclosed, so a reader could take them for work done by hand."
+    redline:
+      emits: none
+
+  # ---------- Nothing of the authors' is ever lost ----------
+  - id: PRESERVE-NOTHING-DELETED-01
+    kind: process-rule
+    dimension: self-verification
+    severity: must
+    statement: "A tool that writes a copy of an author's document may only ADD. Any element the author put there must still be there afterwards, and this is CHECKED against the source rather than asserted."
+    detect: "Count in both files and compare: figures, footnote and endnote marks and the notes themselves, hyperlinks, bookmarks, tables and cells, media files, text length, and existing comments by id and author. Anything lower in the output is a failure. A tracked change is not a deletion, because it keeps the original text. Run `python engine/tools/preservation.py SOURCE.docx OUTPUT.docx`."
+    example: "Editing a sentence deleted the figure beside it and the footnote mark after it, while the program printed 'applied: 1 failed: 0'. All of its counts were about what it had added."
+    redline:
+      emits: none
+    implemented_by: "engine/tools/preservation.py"
+
+  - id: PRESERVE-COMMENTS-01
+    kind: process-rule
+    dimension: self-verification
+    severity: must
+    statement: "Pre-existing comments are the author's content. A tool never rewrites the comments part; it appends, with ids allocated above the highest already in use."
+    detect: "Compare comment ids and authors before and after, never counts: replacing four comments of a co-author with four of the tool's own leaves the count identical. New ids must start above the highest existing one, or a new comment silently takes over an old one's place."
+    example: "A document holds comments by a co-author; a program writes as many of its own in their place, and a check that only compares counts passes."
+    redline:
+      emits: none
+    implemented_by: "engine/tools/preservation.py"
+
+  - id: PRESERVE-LAYER-NOT-RESOLVE-01
+    kind: process-rule
+    dimension: self-verification
+    severity: must
+    statement: "When two stages disagree about the same text, BOTH reach the author's document under their own author names. A tool does not choose between findings before the author has seen either."
+    detect: "Set the author of each revision to the layer that produced it, so that Word shows the layers as separate collaborators. Where two changes overlap, apply one and attach the other as a comment of its own layer on the same words. Never drop the second one. A conflict within one layer is a fault of the tool, not a disagreement."
+    example: "The notation check wants to drop the leading zero of `eta2 = 0.18` while the number check wants to correct the interval around the same words."
+    redline:
+      emits: none
+    implemented_by: "engine/tools/redline.py"
+
+  # ---------- Checks that the programs in engine/tools run ----------
+  - id: COH-PVAL-01
+    kind: manuscript-check
+    dimension: internal-consistency
+    severity: must
+    statement: "The p value reported with a test statistic is the p that statistic and its degrees of freedom actually produce."
+    detect: "Recompute p from the printed statistic and df (statcheck-style) and compare against the printed p at its own precision. Report separately when the recomputation crosses alpha, because that changes the conclusion rather than the digits."
+    example: "F(1, 74) = 3.80 printed as p < .05 recomputes to p = .055."
+    redline:
+      emits: replacement
+      anchor: "the printed p, in its own APA form"
+      change: "the recomputed p at the same precision"
+    implemented_by: "engine/tools/coherence.py"
+
+  - id: STAT-RECALC-01
+    kind: manuscript-check
+    dimension: internal-consistency
+    severity: must
+    statement: "A printed test statistic, its p value, effect size and interval fit together when recomputed by effectcheck."
+    detect: "effectcheck recomputes each printed result. A discrepancy is a proposal: it can also mean another design, sample size or interval method than the one effectcheck assumed. Settle it against the analysis output."
+    example: "V = -0.12, 95% CI [-0.05, -0.19]: Cramer's V cannot be negative, and the bounds are in the wrong order."
+    redline:
+      emits: comment
+      anchor: "the printed statistic"
+      change: "the value of the analysis output, once it is found there"
+    implemented_by: "engine/tools/stats_effectcheck.py"
+
+  - id: CITE-RETRACTED-01
+    kind: manuscript-check
+    dimension: citation-integrity
+    severity: must
+    statement: "No retracted or withdrawn work, and no work under an expression of concern, is cited as if it were sound."
+    detect: "referencecheck asks the registries about every DOI in the reference list. Open the notice before deciding. An entry without a DOI is not checked and is named."
+    example: "A 2004 article is cited as support; its publisher retracted it in 2010."
+    redline:
+      emits: comment
+      anchor: "the reference entry"
+      change: "the authors decide: remove it, or name the retraction where it is cited"
+    implemented_by: "engine/tools/refs_referencecheck.py"
+
+  - id: COH-DF-01
+    kind: manuscript-check
+    dimension: internal-consistency
+    severity: must
+    statement: "The denominator df of a one-way F agrees with the sample size stated for the same table or analysis."
+    detect: "Compare df2 against the N declared in the governing table note. df2 == N means the sample size was printed where the residual df belongs."
+    example: "F(1, 150) printed where the residual df is 148."
+    redline:
+      emits: replacement
+      anchor: "the full F expression"
+      change: "the same expression with the residual df, ONLY where the design is established; otherwise a comment"
+    implemented_by: "engine/tools/coherence.py"
+
+  - id: COH-CILEVEL-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: must
+    statement: "The confidence level printed for a statistic is the level that statistic can take."
+    detect: "Eta-squared, partial eta-squared, R-squared and f-squared cannot be negative and come from F. By convention they take the 90% interval, because it is the one that matches a two-sided alpha of .05: it excludes zero exactly when p < .05. Correlations and d keep 95%. Check the prose, the table notes, and the tables themselves, where the level stands in the column header and the bounds in the cells."
+    example: "Partial eta-squared intervals reported at 95% throughout a supplementary, over tables whose F and df stand in the same row."
+    redline:
+      emits: replacement
+      anchor: "the statistic and its printed CI level"
+      change: "RECOMPUTE the interval at the correct level from the F and df the manuscript itself prints, and ship level and bounds TOGETHER. Never relabel: rewriting 95% to 90% leaves bounds computed at 95% under a label claiming 90%, which makes a true finding produce a false sentence. Where the level is a column header, it moves only if every cell under it moves. Where nothing in the document determines the interval, it stays a comment carrying what WAS computed -- never an instruction to go and recompute it."
+    implemented_by: "bin/item_list.py, engine/tools/coherence.py"
+
+  - id: COH-HYP-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "Every hypothesis the body refers to is stated somewhere in the manuscript or its supplementary, and every stated hypothesis is referred to."
+    detect: "Collect hypothesis numbers from statements and from references, in the manuscript AND its companions, and compare the two sets."
+    example: "The Results report support for Hypotheses 5 and 6; neither is stated."
+    redline:
+      emits: comment
+      anchor: "the reference to the unstated hypothesis"
+      change: "ask for the hypothesis to be stated, or the reference corrected"
+    implemented_by: "engine/tools/coherence.py"
+
+  - id: COH-XREF-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "Every table and figure referred to in the text has a caption, every caption is referred to, and the numbering has no gaps."
+    detect: "Match cross-references against captions in both directions. Attribute references to a CITED paper's exhibits to that paper, not to this one."
+    example: "A manuscript that jumps from Table 11 to Table 14."
+    redline:
+      emits: comment
+      anchor: "the cross-reference or the caption"
+      change: "ask for the exhibit, or for the reference to be corrected"
+    implemented_by: "engine/tools/coherence.py"
+
+  - id: COH-ABSTRACT-01
+    kind: manuscript-check
+    dimension: internal-consistency
+    severity: must
+    statement: "Every statistic in the Abstract appears in the body."
+    detect: "Extract statistics from the Abstract and search the body for the same value, allowing the body's own rounding."
+    example: "An Abstract effect size that the Results never report."
+    redline:
+      emits: comment
+      anchor: "the Abstract statistic"
+      change: "ask which body result it corresponds to"
+    implemented_by: "engine/tools/coherence.py"
+
+  - id: COH-CAUSAL-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: nice
+    statement: "Causal language is used only where the design supports it."
+    detect: "Report causal verbs WITH their sentence, for adjudication. Never assert; a correlational design is a judgment the tool cannot make alone."
+    example: "'increased trust' in a purely correlational analysis."
+    redline:
+      emits: comment
+      anchor: "the causal verb in its sentence"
+      change: "ask whether the design supports the claim"
+    implemented_by: "engine/tools/coherence.py"
+
+  - id: NOT-ITALIC-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "Statistical symbols are italicised as APA requires."
+    detect: "Read the run properties, not the text: a symbol in an upright run is the defect, and a run italicised via rStyle counts as italic."
+    example: "p, M, SD, F, t and r set upright in the Results."
+    redline:
+      emits: replacement
+      anchor: "the upright symbol"
+      change: "set the symbol italic as a tracked formatting change; its text stays as it is"
+    implemented_by: "engine/tools/notation.py"
+
+  - id: NOT-ZERO-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "A leading zero is omitted only for statistics that cannot exceed 1."
+    detect: "p, r and eta-squared take no leading zero. A standardized beta CAN exceed 1 and therefore keeps its zero."
+    example: "p = 0.03 in the Results."
+    redline:
+      emits: replacement
+      anchor: "the statistic and its value"
+      change: "the same value without the leading zero"
+    implemented_by: "engine/tools/notation.py"
+
+  - id: NOT-PEXACT-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "A p value is reported exactly; `p < .001` is the only inequality APA 7 permits in running text."
+    detect: "Flag `p < .05`, `p < .01`, `p > .05` and every other inequality except `p < .001`, in PROSE and in table CELLS. Exempt a table's asterisk probability note (`*p < .05. **p < .01.`) — APA 7 permits those and only those. Where the sentence prints the test statistic and its degrees of freedom, the exact p is recomputable: propagate the statistic's own rounding interval and propose the value only where both ends round to the same three decimals, because anything else invents precision the document does not carry."
+    example: "p < .05 in the Results, beside F(1, 208) = 4.61."
+    redline:
+      emits: replacement
+      anchor: "the inequality and its value"
+      change: "the exact p recomputed from the statistic printed beside it"
+    implemented_by: "engine/tools/notation.py"
+
+  - id: APA-VOICE-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: nice
+    statement: "The Method and Results describe what the researchers did in the active voice."
+    detect: "APA 7 §4.13 prefers the active voice and the first person for the authors' own actions. Match `was/were + past participle` in the Method and Results where the agent is the authors — `participants were recruited`, `data were analysed` — and propose `we recruited participants`. Exempt a passive whose subject is the PARTICIPANT acting or being measured (`participants were asked to rate`), a passive with a named agent (`... by the second author`), and anything in a quotation, a reference entry or a table."
+    example: "Data were collected using Qualtrics."
+    redline:
+      emits: replacement
+      anchor: "the passive clause"
+      change: "the same clause in the active voice, first person plural"
+    implemented_by: "by hand"
+
+  - id: NOT-SPACE-01
+    kind: manuscript-check
+    dimension: statistical-reporting
+    severity: should
+    statement: "Operators in statistical expressions are spaced as APA requires."
+    detect: "Match only inside a statistical expression. Code, URLs and query strings must be exempt: rewriting `n<-100` to `n < -100` turns an assignment into a comparison."
+    example: "p<.05 in a table note."
+    redline:
+      emits: replacement
+      anchor: "the unspaced expression"
+      change: "the same expression with APA spacing, and no other character changed"
+    implemented_by: "engine/tools/notation.py"
+
+  - id: NOT-TERM-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: nice
+    statement: "A term is spelled one way throughout."
+    detect: "Count both forms and propose the DOMINANT one, not a hardcoded canon. Exempt quoted titles in the reference list and any string inside a URL."
+    example: "'pre-registration' and 'preregistration' in one manuscript."
+    redline:
+      emits: replacement
+      anchor: "the minority spelling"
+      change: "the form the manuscript itself uses most"
+    implemented_by: "engine/tools/notation.py"
+
+  - id: PREREG-DEVIATION-01
+    kind: manuscript-check
+    dimension: prereg-transparency
+    severity: must
+    statement: "Every pre-registered analysis is reported, and every departure from the plan is disclosed in the manuscript with a justification."
+    detect: "Against a DECLARED plan (YAML), check that each planned result appears in the manuscript and that each departure carries both a justification and a disclosure the reader of the paper can see. A justification recorded only in the project's own files is not a disclosure."
+    example: "An outlier rule added after registration is mentioned once in the Results and is in no deviations table."
+    redline:
+      emits: comment
+      anchor: "the reported result, or where the missing one belongs"
+      change: "ask for the analysis, or for the deviation to be disclosed"
+    implemented_by: "by hand"
+
+  - id: LINK-RESOLVE-01
+    kind: manuscript-check
+    dimension: prereg-transparency
+    severity: must
+    statement: "Every URL and DOI in the manuscript resolves."
+    detect: "Ask doi.org WITHOUT following redirects rather than asking the publisher: a 3xx means registered, a 404 means it does not exist. Treat 401/403/429 and 5xx as the server refusing the CHECKER, never as the author's defect, and say so in those words."
+    example: "Working DOIs reported as dead, because publishers refuse requests that do not come from a browser."
+    redline:
+      emits: comment
+      anchor: "the link's display text or URL"
+      change: "ask for the address to be repaired, stating what was actually observed"
+    implemented_by: "engine/tools/links.py"
+
+  - id: LINK-VIEWONLY-01
+    kind: manuscript-check
+    dimension: prereg-transparency
+    severity: must
+    statement: "A published manuscript links to a public project, not to an anonymised view-only token."
+    detect: "Any OSF URL carrying view_only=."
+    example: "An OSF view-only link left in the accepted manuscript."
+    redline:
+      emits: comment
+      anchor: "the link"
+      change: "ask for the project to be made public and the plain URL used"
+    implemented_by: "engine/tools/links.py"
+
+  - id: LINK-PROXY-01
+    kind: manuscript-check
+    dimension: prereg-transparency
+    severity: must
+    statement: "A link is not routed through an institutional library proxy."
+    detect: "Match ezproxy / proxy.lib / idm.oclc.org / libproxy patterns. A proxied link answers 200 with a login page, so every resolver passes it and almost no reader can use it."
+    example: "doi-org.ezproxy.example.edu/10.1234/... in a reference list."
+    redline:
+      emits: replacement
+      anchor: "the link's display text or URL"
+      change: "the publisher's own address, recovered from the DOI inside the proxied URL"
+    implemented_by: "engine/tools/links.py"
+
+  - id: LINK-HTTPS-01
+    kind: manuscript-check
+    dimension: prereg-transparency
+    severity: should
+    statement: "Links are https."
+    detect: "A plain http scheme, excluding links already flagged as proxied."
+    example: "http://osf.io/... in a data-availability statement."
+    redline:
+      emits: comment
+      anchor: "the link"
+      change: "ask for the https form"
+    implemented_by: "engine/tools/links.py"
+
+  - id: EXHIBIT-DUPNUM-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "No two exhibits carry the same number."
+    detect: "Read the tables themselves, not only the captions: group captions by (kind, number) and flag any number claimed by two different exhibits."
+    example: "One supplementary uses the caption 'Table S7' for two different tables."
+    redline:
+      emits: comment
+      anchor: "the duplicated caption"
+      change: "ask which exhibit keeps the number"
+    implemented_by: "engine/tools/exhibits.py"
+
+  - id: EXHIBIT-BODY-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "A caption has a table under it."
+    detect: "Walk w:tbl elements and match each caption to a table before or after it. A caption with no body is a rebuild that kept the title and dropped the content; every prose check passes on it."
+    example: "A rebuild that dropped a table body and kept its caption."
+    redline:
+      emits: comment
+      anchor: "the caption"
+      change: "ask for the table, or for the caption to be removed"
+    implemented_by: "engine/tools/exhibits.py"
+
+  - id: EXHIBIT-EMPTY-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "A table has data in it."
+    detect: "Count cells with content, drawings included: a one-cell layout table that holds a screenshot is not an empty table."
+    example: "A captioned table with a header row and no data rows."
+    redline:
+      emits: comment
+      anchor: "the caption"
+      change: "ask for the data, or for the exhibit to be removed"
+    implemented_by: "engine/tools/exhibits.py"
+
+  - id: EXHIBIT-NOTE-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "A table note defines the columns that table actually has."
+    detect: "Parse symbol = prose definitions in the note and check each against the table's own header cells. Needs a human: a note legitimately defines typography (Boldface = significant paths) as well as columns."
+    example: "A note defining CIL and CIH columns the table does not have."
+    redline:
+      emits: comment
+      anchor: "the note"
+      change: "ask whether the note was carried over from another table"
+    implemented_by: "engine/tools/exhibits.py"
+
+  - id: INVENTORY-MAP-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "Every exhibit in the source document was either carried into the rebuild on purpose or dropped on purpose, with a reason."
+    detect: "Write the map from source to rebuild by hand and check it in both directions. Similar captions are not enough: they called two tables absent that were present under new captions."
+    example: "A rebuild that silently dropped an exhibit and passed every other gate."
+    redline:
+      emits: comment
+      anchor: "the exhibit's label"
+      change: "ask for the mapping, or for the reason it was dropped"
+    implemented_by: "engine/tools/exhibits.py"
+
+  # ---------- What the cells of a table say ----------
+  - id: TBL-TOTAL-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: must
+    statement: "A row or column labelled as a total equals the sum of the cells it totals."
+    detect: "Sum the column's other data cells and compare, with a tolerance of n x half an ulp of the PRINTED precision: each addend is rounded before it is printed, so an exact comparison reports every correctly-rounded table in the manuscript."
+    example: "A demographics table whose Total row was typed before a group was removed."
+    redline:
+      emits: replacement
+      anchor: "the numeric token in the total cell"
+      change: "the sum of the column's own data cells, written the way that cell is written"
+    implemented_by: "engine/tools/tablecells.py"
+
+  - id: TBL-RANGE-01
+    kind: manuscript-check
+    dimension: internal-consistency
+    severity: must
+    statement: "A cell holds a value the quantity in its column header can actually take."
+    detect: "Correlation outside [-1, 1], p outside [0, 1], percentage outside [0, 100], negative SD. Correlation columns are found by SHAPE (integer headers, numbered row labels) so the rule reaches the matrix and not the M and SD beside it. Cronbach's alpha is deliberately excluded: it can legitimately be negative."
+    example: "A correlation matrix prints `36 **` in a row of `.41 ** .28 ** .33 **`: the decimal point was lost, and checks of the prose pass over a two-character cell."
+    redline:
+      emits: replacement
+      anchor: "the numeric token in the offending cell"
+      change: "the decimal point moved to the precision the rest of the block prints, when that is the ONLY placement landing in range; otherwise a comment, because which of the value and the column is wrong is not determinate"
+    implemented_by: "engine/tools/tablecells.py"
+
+  - id: TBL-HEADER-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "A column headed with a numeric quantity holds numbers."
+    detect: "Require EVERY filled cell under the header to be non-numeric before firing. One prose cell is a footnote marker or a spelled-out range; a whole column of them is a column populated from the wrong field. Deliberate blank markers (-, n/a, /) are not counted as filled."
+    example: "An M column whose cells all read `Not reported`."
+    redline:
+      emits: comment
+      anchor: "the first non-numeric cell under the header"
+      change: "ask which field the column was populated from"
+    implemented_by: "engine/tools/tablecells.py"
+
+  - id: TBL-GAP-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "A cell is not empty in a column every other row fills."
+    detect: "THE COLUMN IS THE UNIT, NOT THE ROW. A triangular correlation matrix is empty in a systematic block, so asking whether a row is ragged reports every row of it; asking for the lone hole in an otherwise-filled column does not."
+    example: "A descriptives table missing one group's SD after a paste."
+    redline:
+      emits: comment
+      anchor: "the row label of the row with the hole"
+      change: "ask for the value, or for the note to say why it is absent"
+    implemented_by: "engine/tools/tablecells.py"
+
+  - id: TBL-N-01
+    kind: manuscript-check
+    dimension: internal-consistency
+    severity: must
+    statement: "A whole-sample N stated in a table is the one the Method states."
+    detect: "Capital N only: a lower-case n is a subgroup by APA convention, and comparing it with the sample N would report every good group table. When the Method states more than one candidate (for example `620 completed ... 588 passed`) the check declines and says so, instead of picking one and testing every table against it."
+    example: "A table note reads N = 586 in a paper whose Method states N = 588."
+    redline:
+      emits: comment
+      anchor: "the N in the table"
+      change: "ask which of the two is the analysed sample"
+    implemented_by: "engine/tools/tablecells.py"
+
+  - id: TBL-PLACEHOLDER-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "A blank-marker the tables use is defined in a note."
+    detect: "Once per document, naming every table that uses the marker; one finding per column would be a flood. A definition in any note counts."
+    example: "Several tables write `/` in their M and SD columns, and every note defines M, SD and N but not the slash."
+    redline:
+      emits: comment
+      anchor: "the first cell holding the marker"
+      change: "ask which of not-applicable, not-computed or lost-in-the-paste it means"
+    implemented_by: "engine/tools/tablecells.py"
+
+  # ---------- The same content twice ----------
+  - id: DUP-CROSSDOC-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "A passage does not appear near-identically in two documents of one submission."
+    detect: "Look for a run of two or more substantive paragraphs. Four kinds of text recur by design and are left out: the shared title, reference entries, table cells, and anything under 14 words. A run of one is a shared sentence, not a duplicated passage."
+    example: "Two Introduction paragraphs reproduced verbatim in the supplementary."
+    redline:
+      emits: comment
+      anchor: "the first duplicated paragraph"
+      change: "name both locations and ask which document owns the passage — a supplementary is often meant to be readable alone, so the cut is not the tool's to make"
+    implemented_by: "by hand"
+
+  - id: DUP-SOURCE-01
+    kind: manuscript-check
+    dimension: reproducibility
+    severity: should
+    statement: "A passage the single-source .Rmd already carries is not repeated in a submitted document."
+    detect: "Compare with the prose blocks of the .Rmd only and leave the code out: a supplementary that prints the same R code as the analysis file is not duplicated prose."
+    example: "A supplementary section on effect-size calculation the source manuscript already contains."
+    redline:
+      emits: replacement
+      anchor: "the run of duplicated paragraphs"
+      change: "delete them, citing the .Rmd file and line that covers the passage; only where the .Rmd is the declared single source of the text"
+    implemented_by: "by hand"
+
+  - id: DUP-EXHIBIT-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "An exhibit reproduced from another work is identified as such and belongs where it is."
+    detect: "Read the caption and the two paragraphs under it, because a caption is often split. Report once per exhibit: a figure captioned twice is its own defect (EXHIBIT-DUPNUM-01)."
+    example: "A Figure 1 whose caption credits an evaluation scheme to another article: that article's diagram in the main text."
+    redline:
+      emits: comment
+      anchor: "the attribution in the caption"
+      change: "ask for the permission and credit line, or for a move to the supplementary"
+    implemented_by: "by hand"
+
+  # ---------- Citation style and missing references ----------
+  - id: APA-ETAL-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: should
+    statement: "An in-text citation of three or more authors uses \"First et al.\" from the first citation."
+    detect: "Count the authors, do not infer them from punctuation. Exclude reference-list entries (an entry legitimately spells out twenty authors and rewriting one DESTROYS the bibliographic record) and the TITLE (a replication's title names the original authors in full and that is not a citation)."
+    example: "Rivera, Chen, Osei, and Novak (2019) -> Rivera et al. (2019). APA 6 wrote out every author the first time and APA 7 does not, so a manuscript written across the change carries both forms."
+    redline:
+      emits: replacement
+      anchor: "the full author list with its year"
+      change: "first author, \"et al.\", and the year, in the citation's own narrative or parenthetical form"
+    implemented_by: "by hand"
+
+  - id: APA-ETALPUNCT-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: should
+    statement: "`et al.` carries one full stop, after `al`."
+    detect: "`et al` with no stop, and `et. al.` with the stop on the wrong word."
+    example: "(Rivera et al, 2019) -> (Rivera et al., 2019)"
+    redline:
+      emits: replacement
+      anchor: "the surname with the abbreviation after it"
+      change: "Surname et al."
+    implemented_by: "by hand"
+
+  - id: APA-AMP-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: should
+    statement: "`&` is used inside parentheses and `and` in narrative text, never the reverse."
+    detect: "Match the two-author forms in each position and swap the connective."
+    example: "Smith & Jones (2020) -> Smith and Jones (2020)"
+    redline:
+      emits: replacement
+      anchor: "the two-author citation"
+      change: "the same citation with the connective the position requires"
+    implemented_by: "by hand"
+
+  - id: CITE-RESOLVE-01
+    kind: manuscript-check
+    dimension: citation-integrity
+    severity: must
+    statement: "A cited-but-unlisted work arrives as the resolved reference entry, inserted."
+    detect: "Build the entry field by field from the structured record of Crossref, and only when Crossref and OpenAlex independently arrive at the same work (same DOI, same title). When the citation names co-authors, all of them must be in the record: first author and year alone can match an unrelated paper by someone with the same surname. A bare `X et al.` whose co-authors the document never names is refused, not guessed."
+    example: "A work cited five times and missing from the list is inserted as a complete entry, with the registry record as its source."
+    redline:
+      emits: replacement
+      anchor: "the reference-list entry the new one alphabetically follows"
+      change: "the assembled entry, inserted as a tracked block insertion citing the registry record"
+    implemented_by: "by hand"
+
+  - id: CITE-ORPHAN-01
+    kind: manuscript-check
+    dimension: citation-integrity
+    severity: should
+    statement: "Every reference-list entry is cited somewhere in the document."
+    detect: "Search the body and the text inside figures before you say anything: an entry cited only in a figure looks uncited to every text check. Take the reference list as the longest unbroken run of entries, because a cover page can cite the target article in full."
+    example: "An entry left behind when the sentence citing it was deleted."
+    redline:
+      emits: comment
+      anchor: "the reference entry"
+      change: "ask for a citation or for the entry's removal — an uncited entry is either a deleted citation or a work the author meant to cite, and a tool must not choose"
+    implemented_by: "engine/tools/cites_citelink.py (citelink); by hand when it is not installed"
+
+  # ---------- Too many tables ----------
+  - id: CONSOL-TABLES-01
+    kind: manuscript-check
+    dimension: structure-completeness
+    severity: should
+    statement: "Tables that differ only in which analysis they report are merged into one."
+    detect: "Group captioned tables by an IDENTICAL header row — never a similarity threshold, which would put a mean difference and a correlation in one column. The merged table copies every cell from the source tables and adds one column naming the table each row came from; a run REFUSES the group if any cell cannot be found in the document, because the merge is list manipulation and an off-by-one ships the author's own numbers under the wrong labels."
+    example: "Nine of a manuscript's 20 tables fall into three groups with identical header rows; merging them leaves 14 tables."
+    redline:
+      emits: replacement
+      anchor: "a cell of each source table, and the paragraph after the last of them"
+      change: "delete the source tables and insert the merged one, all as tracked changes, and say in the comment which tables it replaces and that keeping them is the alternative"
+    implemented_by: "by hand"
+
+  # ---------- The Discussion, wording, and completing what was registered ----------
+  - id: WRITE-DISCSTATS-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: should
+    optional: house-rule
+    statement: "OPTIONAL HOUSE RULE (apply only when the configuration names it): the Discussion and the Conclusion carry no test statistics and no p values. An effect size with its confidence interval may stay where the argument turns on the magnitude."
+    detect: "Scan the Discussion, General Discussion and Conclusion for F/t/chi-square/z/U/H statistics, degrees of freedom and p values. Do NOT flag an effect size printed with an interval (d, eta-squared, r as an estimate, OR, RR) — those are the permitted form. A statistic in these sections re-argues the Results in a place the reader came to for what it MEANS."
+    example: "'the effect of framing was supported, F(1, 150) = 22.6, p < .001' in a Discussion whose Results section already reports it."
+    redline:
+      emits: replacement
+      anchor: "the test statistic or p value, with the punctuation that attaches it"
+      change: "delete it — the Results already carry it. Where the statistic is the only content of a parenthetical, delete the whole parenthetical rather than leaving `()`."
+    implemented_by: "by hand"
+
+  - id: COH-DISCCOVER-01
+    kind: manuscript-check
+    dimension: consistency
+    severity: must
+    statement: "Every result the Results section reports is taken up in the Discussion or the Conclusion."
+    detect: "For each hypothesis or planned analysis REPORTED in the Results, test whether the Discussion and Conclusion mention it — by label, or by any of the distinctive content terms of its statement. Report only where NONE of them occurs: a partial-overlap threshold turns a differently-worded discussion into a defect."
+    example: "A replication that reports eight hypotheses and discusses six; the two that are never taken up are the two without support."
+    redline:
+      emits: replacement
+      anchor: "the last paragraph of the Discussion"
+      change: "insert a paragraph that names the undiscussed result and quotes the Results sentence that reports it, so that the authors write the interpretation onto a stated fact"
+    implemented_by: "by hand"
+
+  - id: WRITE-SUPPORTLANG-01
+    kind: manuscript-check
+    dimension: writing-argumentation
+    severity: should
+    optional: house-rule
+    statement: "OPTIONAL HOUSE RULE (apply only when the configuration names it): no dichotomous significance language. A result is described as support found or support not found, never as an effect that `was significant`."
+    detect: "Match `was/were (not) (statistically) significant`, `(a|the) significant <noun>`, the adverb `significantly`, and `reached/attained/did not reach significance`. Distinct from STAT-SIGLANG-01, which is only about `marginally significant` and its relatives. A value the sentence CREDITS TO ANOTHER WORK is never rewritten."
+    example: "'participants gave a significantly higher number of examples': the estimate and its interval are in the same sentence and carry the claim."
+    redline:
+      emits: replacement
+      anchor: "the significance phrase"
+      change: "`was significant` -> `we found support for <subject>` and `was not significant` -> `we failed to find support for <subject>`; the bare adverb is deleted. Ship one change and name the other form in its comment; `was (not) supported` only for a hypothesis or prediction, since effects and tests are not supported."
+    implemented_by: "by hand"
+
+  - id: PROC-THREESEAT-01
+    kind: process-rule
+    dimension: provenance
+    severity: must
+    statement: "Every round of changes is checked by a model other than the one that made it, and not only the risky items."
+    detect: "Ask for the risk, not for a review: can this produce a wrong value rather than no value? Ask for the exact place and a one-line failure for each finding. Then: (1) look at the size and the first lines of every answer, because an empty file is not 'found nothing'; (2) put a random code word in the brief and require it back, because a model that could not read the material may invent an answer; (3) treat every finding as a hypothesis until you have reproduced it, before you fix it and before you dismiss it; (4) report what each model found, including nothing."
+    example: "Two different models checked the same repairs and reported 19 separate faults; only four were on both lists. That difference is the reason to ask a second model."
+    redline:
+      emits: none
+    implemented_by: "bin/open_read.py second"
+
+  - id: PREREG-UNTESTED-01
+    kind: manuscript-check
+    dimension: preregistration-adherence
+    severity: must
+    statement: "A pre-registered analysis the report does not present is COMPLETED — the analysis is run, its result written in the template of the report's other results, and its interpretation added to the Discussion. It is never handed back as a choice between removing the hypothesis and adding it."
+    detect: "Take every hypothesis stated in the Introduction or Method that the Results never report, and look it up in the pre-registration. If it is there, this is an OVERSIGHT and the repair is to complete it: first search the Results for the planned statistic under another description — most often the analysis IS reported and only its label is missing — and otherwise compute it from the analysis output the package already carries."
+    example: "Three pre-registered hypotheses have their tests in the Results, but no sentence names them, so the report reads as if three planned analyses were dropped. Marking them withdrawn would delete three registered tests."
+    redline:
+      emits: replacement
+      anchor: "the reported statistic the pre-registration names, or the Results heading"
+      change: "label the reported result with its hypothesis id; or, where the analysis is genuinely absent, insert the result sentence computed from the analysis output and a Discussion sentence interpreting it, each quoting its source"
+    implemented_by: "by hand"
+
+  # ---------- Rules, samples, code and Registered Reports ----------
+  - id: HYP-RULE-01
+    kind: manuscript-check
+    dimension: consistency
+    severity: must
+    statement: "The decision rule that labels a hypothesis supported matches the hypothesis as worded (relative vs absolute; interaction vs simple effect), and the rule is stated once in the Method."
+    detect: "For each 'supported' label, read the wording of the hypothesis in the table and in the pre-registration. Then apply both the literal rule (for example 'insensitive to quantity' = no effect of quantity in that condition) and the rule that the code uses (for example a significant interaction with a smaller effect in that condition). A label that holds only under an unstated rule is a finding. Check that sibling hypotheses are judged by one rule."
+    example: "'Ratings of the vivid option will be insensitive to quantity' is reported as supported although quantity had an effect in that condition, d = -0.61 [-0.80, -0.42]. The relative rule in the code says supported; the hypothesis as worded is not."
+    redline:
+      emits: replacement
+      anchor: "the sentence that labels the hypothesis supported"
+      change: "'partial support' with the relative/absolute distinction spelled out, or a relative rewording of the hypothesis plus a documented deviation"
+    implemented_by: "by hand"
+
+  - id: TRACE-STALESAMPLE-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "When the primary sample changes (e.g. post-exclusion -> full sample), no N, descriptive or summary from the superseded sample survives outside the robustness section."
+    detect: "Search both documents for the old N (and the df that go with it) and for every descriptive not produced by code (mean duration, age); recompute each on the primary sample."
+    example: "After a change to the registered full sample (N = 940), a table still says '921 individuals were recruited', and the mean duration is that of the smaller sample, with no code behind it."
+    redline:
+      emits: replacement
+      anchor: "the stale N or descriptive"
+      change: "the primary-sample value computed in code"
+    implemented_by: "by hand"
+
+  - id: EXTRACT-SDT-01
+    kind: process-rule
+    dimension: verification-process
+    severity: must
+    statement: "Any text extraction used for verification keeps Word content-control (w:sdt) content, such as Mendeley/Zotero citation fields, and its paragraph count is checked against document.xml."
+    detect: "Walk every w:t in document.xml except those inside w:del/w:moveFrom; compare the paragraph count and grep the sdt text against the supplied export. A missing citation makes the cited<->listed bijection wrong."
+    example: "A supplied text export had fewer lines than the document has paragraphs and silently lost a citation inside a reference-manager field, the only place where a wrong year appeared."
+    redline:
+      emits: none
+
+  - id: QUAL-DO-COLS-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "No composite score (mean/sum over items) includes Qualtrics display-order (*_DO_*), timing, click-count or metadata columns."
+    detect: "For every rowMeans/rowSums/select(starts_with()/contains()) that builds a scale, print the exact column names it uses and diff against the item list in the .qsf or codebook."
+    example: "A selector such as starts_with() also picked up the *_DO_* columns and summed them into the scale mean."
+    redline:
+      emits: replacement
+      anchor: "every statistic built on the contaminated composite"
+      change: "the value recomputed from item columns only"
+    implemented_by: "by hand"
+
+  - id: STAT-WELCH-DF-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "A Welch t is printed with its Welch (fractional) df; a Student t with N-2; the label matches the test the code ran."
+    detect: "For each t(df), find the call (t.test var.equal, jmv ttestIS welchs/students) and compare df."
+    example: "t(198) = 2.40 beside a Welch test whose df is 183.6."
+    redline:
+      emits: replacement
+      anchor: "the t(df) string"
+      change: "df of the test that ran"
+    implemented_by: "by hand"
+
+  - id: STAT-PCOL-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Every p-value is taken from the p column of the output, never from an adjacent F/t/df column."
+    detect: "Recompute p from the printed statistic and df (pf/pt) and compare."
+    example: "A p value that is the number from the F column."
+    redline:
+      emits: replacement
+      anchor: "the p string"
+      change: "the recomputed p"
+    implemented_by: "by hand"
+
+  - id: CODE-WRONG-OBJECT-01
+    kind: manuscript-check
+    dimension: reproducibility
+    severity: must
+    statement: "Every setting (contrasts, factor levels, subset filters, reverse keying) is applied to the same data object the reported model is fitted on."
+    detect: "For each model call, trace its data argument back and list every transformation applied to THAT object; a transformation applied to a sibling object (df vs df_clean) is a finding. Name the class: a value bound to the wrong object."
+    example: "Contrasts are set on `df` but the model is fitted on `df_clean`; a filter and a reversed item have the same fault."
+    redline:
+      emits: replacement
+      anchor: "every statistic from the affected model"
+      change: "recomputed values"
+    implemented_by: "by hand"
+
+  - id: STAT-DOUBLE-ADJUST-01
+    kind: manuscript-check
+    dimension: statistics
+    severity: should
+    statement: "Post-hoc p-values are adjusted once: Games-Howell/Tukey are not further Holm/Bonferroni corrected unless pre-registered."
+    detect: "Grep for p.adjust / pairwise_comparisons(p.adjust.method) on top of a Games-Howell/Tukey call."
+    example: "A plotting package applies Holm on top of Games-Howell."
+    redline:
+      emits: replacement
+      anchor: "the adjusted p"
+      change: "single-adjusted p"
+    implemented_by: "by hand"
+
+  - id: REPEVAL-DIRECTION-01
+    kind: manuscript-check
+    dimension: replication-evaluation
+    severity: must
+    statement: "An effect in the opposite direction to the original is never labelled signal-consistent; a hypothesis is tested in the pre-registered direction."
+    detect: "Compare the sign of every replication estimate with the original and with the pre-registered directional hypothesis; check one-sided tests' alternative= against the hypothesis."
+    example: "An effect opposite to the original is labelled 'signal - consistent'; elsewhere the code tests a hypothesis in the wrong direction."
+    redline:
+      emits: replacement
+      anchor: "the LeBel label / supported label"
+      change: "the correct label with a comment showing both signs"
+    implemented_by: "by hand"
+
+  - id: PREREG-SAMPLE-SWITCH-01
+    kind: manuscript-check
+    dimension: prereg
+    severity: must
+    statement: "The primary analysis sample is the pre-registered one (exclusion rules, completion definition); any switch is a documented deviation with results on both samples."
+    detect: "Diff the pre-registered exclusion/completion rules against the code's filter chain; recompute N under the pre-registered rule."
+    example: "The main analysis leaves out participants whom the registered rule keeps, and no deviation says so."
+    redline:
+      emits: replacement
+      anchor: "the deviations table"
+      change: "a new deviation row with both Ns"
+    implemented_by: "by hand"
+
+  - id: PREREG-CONDITIONAL-01
+    kind: manuscript-check
+    dimension: prereg
+    severity: must
+    statement: "Every conditional pre-registered analysis ('if H fails, we will run X') whose condition was met is run and reported, labelled Pre-Registered, Non-Confirmatory."
+    detect: "List every 'if ... we will' sentence in the pre-registration, evaluate its trigger on the real results, and require a reported result for each triggered one."
+    example: "Order effects and Bayesian follow-ups were registered for the case that a hypothesis fails. It failed, and the analyses are only in a separate script."
+    redline:
+      emits: replacement
+      anchor: "the Results subsection of the triggering hypothesis"
+      change: "the conditional analysis result with its label"
+    implemented_by: "by hand"
+
+  - id: PREREG-STAGE1-TEXT-01
+    kind: manuscript-check
+    dimension: prereg
+    severity: must
+    statement: "In a Stage 2 Registered Report the Introduction, rationale, hypotheses and Method match the accepted (IPA) Stage 1 version, apart from tense, real-sample facts and documented deviations."
+    detect: "Align the Stage 2 file with the accepted Stage 1 file paragraph by paragraph (`assets/stage_compare.py`) and class each difference: tense or real data (keep), substantive (restore, or log as a deviation), Stage 1 placeholder now filled (keep). Read the analysis plan word for word: a plan rewritten to match the tests that were run hides a dropped registered test."
+    example: "The registered single test across three conditions has become three pairwise tests in the plan, with no deviation entry."
+    redline:
+      emits: replacement
+      anchor: "each divergent paragraph"
+      change: "the Stage 1 wording, or a deviation-table row"
+    implemented_by: "by hand"
+
+  - id: PREREG-CORRECTION-FAMILY-01
+    kind: manuscript-check
+    dimension: prereg
+    severity: should
+    statement: "When a correction for multiple comparisons was promised, the set of tests it was applied to is named; when the pre-registration names no set, the result is given for each defensible set and any conclusion that depends on the choice says so."
+    detect: "Find every 'corrected for multiple comparisons' in the pre-registration and the report; list the tests in each set; recompute the adjusted p-values for all focal tests, for the tests of each hypothesis, and for the registered tests."
+    example: "Stage 1 named no set of tests; one result is supported with the correction applied to one set and not to another."
+    redline:
+      emits: replacement
+      anchor: "the analysis strategy, and the sentence interpreting the affected test"
+      change: "the set of tests used, and the dependence of the conclusion on it (in a Stage 2: in the Results or the deviations table, not in the accepted plan)"
+    implemented_by: "by hand"
+
+  - id: PREREG-LINK-FROZEN-01
+    kind: manuscript-check
+    dimension: prereg
+    severity: must
+    statement: "The link given as the pre-registration opens a frozen registration dated before data collection, not a file or an editable project."
+    detect: "Ask https://api.osf.io/v2/registrations/<id>/ and /v2/files/<id>/ for each OSF link: a registration has date_registered, and withdrawn must be false; compare the date with the first StartDate of a real participant (previews and test responses do not count). List the files in the registration and confirm that the survey and the analysis plan are among them."
+    example: "The link opens a PDF of the Stage 1 report; the frozen registration has another address."
+    redline:
+      emits: replacement
+      anchor: "the pre-registration link"
+      change: "the link of the frozen registration, with its date in the comment"
+    implemented_by: "by hand"
+
+  - id: TRACE-PCT-MEANING-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Every percentage is the share of the thing its sentence names: numerator and denominator are the event and the group in the words, not only numbers that exist in the output."
+    detect: "For each percentage write 'share of WHOM doing WHAT' from the sentence, then compute exactly that from the raw data. Percentages near 100% or several options that together exceed 100% are the fingerprint of a wrong event."
+    example: "'96 out of 120' is printed as the participants who chose the target; it is the number who did not choose the decoy."
+    redline:
+      emits: replacement
+      anchor: "the percentage and its counts"
+      change: "the share the sentence describes"
+    implemented_by: "by hand"
+
+  - id: STAT-BF-DIRECTION-01
+    kind: manuscript-check
+    dimension: numbers-trace
+    severity: must
+    statement: "Each Bayes factor is read in the direction of its subscript: BF01 above 1 favours the null hypothesis, BF10 above 1 the alternative; text, tables and Discussion agree on the direction, and the prior is the registered one or a listed deviation."
+    detect: "List every Bayes factor and every Bayesian sentence, those without a number included; write the direction from the output's label beside it; compare the prior with the pre-registration."
+    example: "The Discussion describes BF01 = 6.40 as moderate evidence for a difference."
+    redline:
+      emits: replacement
+      anchor: "the sentence with the wrong direction"
+      change: "the direction the Bayes factor shows"
+    implemented_by: "by hand"
+
+  - id: TARGET-FEASIBLE-01
+    kind: manuscript-check
+    dimension: target-fidelity
+    severity: should
+    statement: "Each original-article test statistic is checked for feasibility against the article's own M, SD and N (t/F/p/eta-squared reproducible, classical vs partial eta-squared); impossible values are disclosed in a footnote and a Supplementary 'Original-article statistics' section."
+    detect: "Recompute t from M/SD/N (and F = t^2 for 2 groups), p from t/df, d from t; GRIM/GRIMMER on means and SDs of integer scales."
+    example: "The original prints t = 4.10 where its own means, SDs and Ns give t = 2.85."
+    redline:
+      emits: replacement
+      anchor: "the first mention of the original statistic"
+      change: "a footnote disclosing the inconsistency"
+    implemented_by: "by hand"
+
+  - id: DATA-PRIVACY-01
+    kind: manuscript-check
+    dimension: hygiene
+    severity: must
+    statement: "Shared data files contain no direct identifiers (IP address, latitude/longitude, Prolific/MTurk IDs, emails, free-text names)."
+    detect: "List the columns of every shared .sav/.csv and grep names and labels for IPAddress, Location*, PROLIFIC_PID, workerId, email, RecipientName; hash-compare with any public copy."
+    example: "A public .sav file holds IP addresses and locations."
+    redline:
+      emits: comment
+      anchor: "the data availability statement"
+      change: "name the shared file and the identifying columns to remove"
+    implemented_by: "by hand"
+
+  - id: FRONT-THESIS-01
+    kind: manuscript-check
+    dimension: structure
+    severity: must
+    statement: "A thesis turned into a submission has journal front matter: final author order with joint-first notes, ORCIDs, current affiliations, corresponding author, CRediT crediting the thesis, funding checked against the pre-registration, and no thesis-only material (student number, course code, supervisor line, personal acknowledgements, reply appendices)."
+    detect: "Search the title page for student numbers, course codes, 'thesis' and 'supervisor'; compare the author block with what the authors told you."
+    example: "The submitted file still has the student number and the course code on its title page."
+    redline:
+      emits: replacement
+      anchor: "the title page block"
+      change: "journal author block"
+    implemented_by: "by hand"
+
+# Short index of further checks after data collection. One line each; the statement is the check.
+post_data_index:
+  reproducibility:
+    - {id: REPRO-SINGLE-01, sev: must, short: "all analyses in ONE Rmd that knits end-to-end"}
+    - {id: REPRO-INLINE-01, sev: must, short: "every reported number computed inline, not hardcoded"}
+    - {id: REPRO-PKGVER-01, sev: must, short: "package+versions and sessionInfo logged"}
+    - {id: REPRO-STATCHECK-01, sev: should, short: "effectcheck (or statcheck) shows no inconsistency between statistic and p"}
+    - {id: REPRO-JMV-01, sev: should, optional: house-rule, short: "primary analyses run in jmv with effect sizes and intervals switched on"}
+    - {id: REPRO-FIG-01, sev: should, optional: house-rule, short: "ggstatsplot figures at >=300 dpi"}
+    - {id: REPRO-IMPORT-01, sev: should, short: "SPSS-safe import, relative paths"}
+  statistical-reporting:
+    - {id: STAT-CI-01, sev: must, short: "every inferential test reports an effect size and its CI (95%; 90% for eta-squared and the like), matching the code"}
+    - {id: STAT-APA-01, sev: must, short: "full APA-7 form per design (stat, df, p, ES, CI)"}
+    - {id: STAT-DESC-01, sev: should, short: "descriptives: n,M,SD,Mdn,min,max,skew,kurt per condition"}
+    - {id: STAT-XPKG-01, sev: should, short: "ES cross-checked in 2 packages, agree"}
+    - {id: STAT-BAYES-01, sev: should, short: "Bayes factors with evidence class + prior robustness"}
+    - {id: STAT-PAIRED-01, sev: should, short: "matched-pair tests for within/paired structure"}
+    - {id: STAT-ASSUMP-01, sev: should, short: "assumption/outlier checks reported"}
+    - {id: STAT-ROBUST-01, sev: should, short: "robustness across exclusion sets / test choices"}
+  replication-evaluation:
+    - {id: REPEVAL-CLOSENESS-01, sev: must, short: "LeBel 2018 closeness table"}
+    - {id: REPEVAL-OUTCOME-01, sev: must, short: "LeBel 2019 per-hypothesis outcome (signal/consistency/similarity)"}
+    - {id: REPEVAL-SIDEBYSIDE-01, sev: must, short: "original vs replication ES[CI] side-by-side"}
+    - {id: REPEVAL-ORIGES-01, sev: must, short: "original ES reconstructed step-by-step with CIs"}
+    - {id: REPEVAL-EQUIV-01, sev: should, short: "small-telescopes/TOST on null-ish results"}
+    - {id: REPEVAL-BIDIR-01, sev: should, short: "bidirectional CI overlap for consistency"}
+    - {id: REPEVAL-SUMMARY-01, sev: should, short: "multi-criteria evaluation summary table"}
+    - {id: REPEVAL-DECISION-01, sev: should, short: "pre-specified overall-support decision rule"}
+  prereg-transparency:
+    - {id: PREREG-DEV-01, sev: must, short: "explicit deviations-from-prereg table, complete"}
+    - {id: PREREG-OSF-01, sev: must, short: "live OSF links (abstract+body) resolve"}
+    - {id: PREREG-ETHICS-01, sev: must, short: "ethics body + approval number"}
+    - {id: PREREG-AVAIL-01, sev: must, short: "availability of data, code and materials, with a licence"}
+    - {id: PREREG-SEQUENCE-01, sev: should, short: "collected-after-prereg / before-analysis statement"}
+    - {id: PREREG-AI-01, sev: should, short: "AI-use disclosure"}
+  design-power:
+    - {id: POWER-SMALLTEL-01, sev: must, short: "small-telescopes (d33%) sample justification"}
+    - {id: POWER-SENS-01, sev: must, short: "sensitivity: smallest detectable ES at 80/95% power"}
+    - {id: POWER-JUSTIFY-01, sev: must, short: "final N decision justified (planned vs achieved)"}
+    - {id: POWER-SAMPLECMP-01, sev: should, short: "original vs replication sample table"}
+    - {id: POWER-RECRUIT-01, sev: should, short: "platform + all quality filters specified"}
+  confirmatory-exploratory:
+    - {id: CONFEXP-SPLIT-01, sev: must, short: "confirmatory vs extension clearly separated"}
+    - {id: CONFEXP-LABEL-01, sev: must, short: "exploratory/order analyses labeled non-confirmatory"}
+  structure-completeness:
+    - {id: STRUCT-SECTIONS-01, sev: must, short: "all required sections present"}
+    - {id: STRUCT-DECL-01, sev: must, short: "declarations: COI, funding, CRediT, rights, ORCID, own-OSF-DOI"}
+    - {id: STRUCT-EXCLUSION-01, sev: must, short: "exclusion decision-rules + N waterfall"}
+    - {id: STRUCT-PROJTYPE-01, sev: must, short: "project type declared"}
+    - {id: STRUCT-SUPPTOC-01, sev: should, optional: house-rule, short: "supplementary has a hyperlinked table of contents"}
+    - {id: STRUCT-MEASURES-01, sev: should, short: "measures/materials cross-index"}
+    - {id: STRUCT-HYPNUM-01, sev: should, optional: house-rule, short: "separate numbering for replication and extension hypotheses (R-H1, E-H1)"}
+    - {id: STRUCT-UNUSED-01, sev: should, short: "collected-but-unreported measures disclosed"}
+  writing-argumentation:
+    - {id: WRITE-COHERENCE-01, sev: should, short: "intro↔results↔discussion consistent; methods match results"}
+    - {id: WRITE-DISC-01, sev: should, short: "discussion humble, evidence-proportional, no overclaim"}
+    - {id: WRITE-ABSTRACT-01, sev: should, short: "abstract: design, key effects+CIs, verdict"}
+    - {id: WRITE-INTRO-01, sev: should, short: "dense positioned introduction"}
+    - {id: WRITE-LIMITS-01, sev: should, short: "limitations by validity type + generalizability"}
+    - {id: WRITE-COG-01, sev: should, short: "Constraints on Generality statement"}
+    - {id: WRITE-POLISH-01, sev: nice, short: "spelling/grammar + preprint health check"}
+  citation-integrity:
+    - {id: CITE-DOI-01, sev: must, short: "valid DOIs, none retracted (engine/tools/refs_referencecheck.py: referencecheck)"}
+    - {id: CITE-TARGET-01, sev: must, short: "target cited with exact result locations"}
+    - {id: CITE-CREDIT-01, sev: should, short: "original authors credited/thanked"}
+    - {id: CITE-SUPPORT-01, sev: should, short: "citations actually support their claims"}

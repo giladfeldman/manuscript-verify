@@ -1,0 +1,7 @@
+
+communications/
+__pycache__/
+.pytest_cache/
+tmp/
+.claude/*
+!.claude/skills/

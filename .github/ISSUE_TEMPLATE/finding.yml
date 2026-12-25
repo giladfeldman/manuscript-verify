@@ -1,0 +1,21 @@
+name: A wrong or missed finding
+description: The skill reported something that is right, or missed something that is wrong
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Please replace unpublished text and names with an invented example.
+  - type: textarea
+    id: printed
+    attributes: {label: The sentence or table as printed}
+    validations: {required: true}
+  - type: textarea
+    id: said
+    attributes: {label: What the skill said and what is right}
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: Version (top of CHANGELOG.md)}
+    validations: {required: true}
+  - type: textarea
+    id: check
+    attributes: {label: "Output of `python install.py --check`", description: It contains folder names of your computer. Remove what you do not want to show.}

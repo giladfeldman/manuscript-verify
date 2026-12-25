@@ -1,0 +1,7 @@
+name: An idea
+description: Something the skill should check or do
+body:
+  - type: textarea
+    id: idea
+    attributes: {label: "What should it do, and which error would it catch?"}
+    validations: {required: true}

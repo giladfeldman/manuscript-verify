@@ -1,0 +1,5 @@
+Preregistration (invented)
+H1: People who drink coffee solve more puzzles than people who drink water.
+H2: People who drink coffee report a better mood than people who drink water.
+Sample: we stop at 120 participants after exclusions. Exclusion: failing the attention check.
+Analyses: independent-samples t tests, two-sided, alpha = .05, for puzzles solved and for mood.

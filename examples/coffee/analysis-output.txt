@@ -1,0 +1,7 @@
+Invented data, simulated with seed 20260101
+Participants: 126 recruited, 6 excluded (failed the attention check), 120 analysed (60 coffee, 60 water)
+
+Puzzles solved: coffee M = 12.68, SD = 2.99; water M = 10.55, SD = 3.27
+  t(118) = 3.73, p < .001, d = 0.68, 95% CI [0.31, 1.05]
+Mood (1-7): coffee M = 4.53, SD = 1.08; water M = 4.70, SD = 1.13
+  t(118) = -0.84, p = .405, d = -0.15, 95% CI [-0.51, 0.21]
