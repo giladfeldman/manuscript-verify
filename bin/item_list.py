@@ -44,7 +44,7 @@ CONNECTED = {"effectcheck": "stats_effectcheck", "citelink": "cites_citelink", "
 PRINTED = (".txt", ".html", ".htm", ".pdf", ".docx", ".md", ".log", ".out", ".lst")   # what a program printed: raw data and code hold so many numbers that they match anything
 FIELD = {"main": "main", "supp": "supplementary"}
 MADE_BY_CODE = ("NOT-ZERO", "NOT-SPACE", "NOT-ITALIC", "NOT-DECIMAL", "NOT-DP")   # form only: no claim, so no reader of wording
-VALUE = re.compile(r"(?<![\w.])-?(?:\d{1,3}(?:,\d{3})+|\d+)?\.\d+(?![\d.]*\.\d)(?!\w)")
+VALUE = re.compile(r"(?<![\w.])-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)?\.\d+(?:e[+-]?\d+)?|\d+e-\d+)(?![\d.]*\.\d)(?!\w)", re.I)
 ANY = re.compile(r"(?<![\w.])-?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+|(?<=\d))(?:e[+-]?\d+)?(?![\w])", re.I)
 RULE = "eta-squared cannot be negative and comes from an F test, so the interval that matches a two-sided .05 test is the 90% one; "
 START, END = "<!-- coverage: written by code, do not edit -->", "<!-- end of coverage -->"
@@ -77,9 +77,15 @@ def dec(s):
     return len(s.split(".")[1]) if "." in s else 0
 
 
+def tens(t):
+    """`1.5 \u00d7 10-6` as `1.5e-6`, one number. Without a sign or `^` (`3 \u00d7 106`) it may be a product, and stays."""
+    t = t.translate(str.maketrans("\u2070\u00b9\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207b\u207a", "013456789-+"))
+    return re.sub(r"(?<=\d)\s*[\u00d7x*\u00b7\u22c5]\s*10\s*(?:\^\s*[{(]?([+-]?\d+)[})]?|([+-]\d+))(?!\d)", lambda m: "e" + (m[1] or m[2]), t)
+
+
 def values(t):
     """The numbers printed with a decimal point; not those inside a link, a DOI or a version such as 4.1.2."""
-    t = re.sub(r"(?i)\b(?:https?://|doi:?\s*|www\.)\S+|\b10\.\d{4,}/\S+|\b\d+\.\d+\.\d+\S*", " ", plain(t))
+    t = re.sub(r"(?i)\b(?:https?://|doi:?\s*|www\.)\S+|\b10\.\d{4,}/\S+|\b\d+\.\d+\.\d+\S*", " ", tens(plain(t)))
     return [m[0].replace(",", "") for m in VALUE.finditer(re.sub(r"(?<=\d)-(?=[\d.])", " ", t))]
 
 
@@ -91,7 +97,7 @@ def slack(s):
 
 def signed(t):
     """[(value with its sign, is it followed by %)]. The dash between two numbers (`.12-.26`, `p. 10-20`) is no minus."""
-    t, out = re.sub(r"(?<=\d)-(?=[\d.])", " ", plain(t)), []
+    t, out = re.sub(r"(?<=\d)-(?=[\d.])", " ", tens(plain(t))), []
     for m in ANY.finditer(t):
         try:
             out.append((float(m[0].replace(",", "")), bool(re.match(r"\s*%", t[m.end():]))))
@@ -265,6 +271,7 @@ def intervals(doc):
         t, end = plain(t), 0
         for m in PROSE.finditer(t):
             gap = t[end:m.start()]
+            gap = gap[max([x.end() for x in re.finditer(r"[.!?]\s+(?=[A-Z])", gap)] or [0]):]   # an F of the sentence before may be another outcome's
             fs = F_TEST.findall(gap)
             out.append({"para": i, "table": None, "es": m[2], "level": m[3], "lo": m[4], "hi": m[5], "span": [m.start(), m.end()],
                         "level_at": m.start(3) - m.start(), "lo_at": m.start(4) - m.start(), "hi_at": m.start(5) - m.start(), "f": fs[-1] if len(fs) == 1 else None,
@@ -361,7 +368,7 @@ def ours(output, target):
         for x in reversed(lines[max(0, i - 60):i]):
             n = [q for q in ANY.findall(x) if re.search(r"\d", q) and q not in ("90", "95", "99")]
             if not n and len(re.findall(r"[^\W\d]+", x)) >= 2:   # words and no numbers: the heading
-                return bool(re.search(r"(?<![\w'])F(?![\w'])", x))
+                return bool(re.search(r"(?<![\w'])F(?![\w'])", x) and re.search(r"(?i)(?<![\w'])(?:df\d?|num|den|p|Pr|sig|SS|MS|(?:sum|mean) sq\w*|\u03b7\S*|p?eta\S*|ges)(?![\w'])", x))   # `Sex F M` heads no table of tests
         return False
 
     def test(f):
@@ -382,7 +389,12 @@ def ours(output, target):
                     continue
                 name = named.search(x[:m.start()])
                 name = name[1] if name else None
-                if re.search(r"\bF\s*\([^()]*\)[\s=:<>]*$", x[:m.start()]) or name in ("F", "Fvalue", "F_value", "value", "statistic"):
+                told = re.search(r"\bF\s*\(([^()]*)\)[\s=:<>]*$", x[:m.start()])
+                if told or name in ("F", "Fvalue", "F_value") or name in ("value", "statistic") and re.search(r"\bF[\s.-]*(?:value|statistic)[\s=:<>(]*$", x[:m.start()]):
+                    beside = [float(q) for q in re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", told[1].replace(",", " "))] if told else []
+                    beside = beside or [float(q) for q in re.findall(r"\bon\s+(\d+(?:\.\d+)?)\s+and\b|\bdf1\s*[=:]\s*(\d+)", x) for q in q if q]
+                    if len(beside) > (1 if told else 0) and beside[0] != d1:   # F(3, 98) is not the test F(1, 98)
+                        continue
                     return True
                 if name in (None, "num", "den") and any(k == d1 for q, k in at if q is not m) and is_anova(i, d1, d2, F, [q[0] for q, _ in at if q is not m]):   # a printed row: effect, df, F, p
                     return True
@@ -846,7 +858,7 @@ def source_line(out, texts, who, f, quote, need, errs, sign=""):
     if not hit and own.startswith(base + os.sep) and os.path.isfile(own) and not own.lower().endswith((".yaml", ".yml", ".md", ".json", ".py")):
         hit = [open(own, encoding="utf-8", errors="replace").read()]
     q = R.flat(str(quote or ""))
-    if not hit or not q or not any(q in R.flat(line) for t in hit for line in t.splitlines()):
+    if not hit or not q or not any(R.docxtext().quote_at(R.flat(line), q) >= 0 for t in hit for line in t.splitlines()):   # `.30` is no quote of `-.30`
         errs.append(f"{who}: the quote is not on one line of {f or '(no file named)'} (an analysis, original, pre-registration or computed file; never the manuscript)")
         return False
     pile = Pile([str(quote)])
@@ -1289,6 +1301,31 @@ def carried(path):
     return said, any_
 
 
+def not_made(final, doc, role, claims, folded, at, was, now, name):
+    """Corrections in words whose own paragraph still reads as before, and edits whose new words are nowhere in the copy: the id alone proves nothing."""
+    errs = []
+    for r in final:
+        for x in r["actions"]:
+            if r["ship"] != "tracked" or x.get("code_edit") or x["doc"] not in (doc, "both"):
+                continue
+            for q in x["places"]:
+                m = re.search(r"-([msp])(\d+)(?:\.\.(\d+))?$", q)
+                mine = [v for k, v in claims.items() if R.at_place(k, q)]
+                if not m or q in folded or not mine or m[1] == ("s" if role == "main" else "m"):
+                    continue
+                if any(v.get("fmt") for v in mine) or not any(v.get("ins") or v.get("del") for v in mine):   # a format shows in no text; one that made no change is reported elsewhere
+                    continue
+                rng = [i for i in range(int(m[2]), int(m[3] or m[2]) + 1) if i in at]
+                if rng and all(was[at[i]] == now[at[i]] for i in rng):
+                    errs.append(f"{q}: the edit with this id changed another paragraph; the one the finding names reads as before in {name} (if the correction belongs elsewhere, say so with `fold`)")
+    text = [R.flat(t) for t in now]
+    for k, v in claims.items():
+        lost = [w for w in v.get("wrote") or [] if R.flat(w) and not any(R.flat(w) in t for t in text)]
+        if lost and (v.get("ins") or v.get("del")) and not v.get("layered_with") and not v.get("absorbed"):
+            errs.append(f"{name}: the edit {k} wrote {lost[0][:80]!r}, and the copy no longer reads that")
+    return errs
+
+
 def check_copies(out, copies):
     """The delivered Word files themselves: every change is tracked, every code-made one is there, and no eta-squared interval was made wrong.
     `copies`: {file: the edits its delivery record claims}; the record is only believed as far as the file bears it out."""
@@ -1312,7 +1349,7 @@ def check_copies(out, copies):
             errs.append(f"{os.path.basename(c)}: its delivery record lists {len(ghosts)} edit(s) that have no comment in the file: {', '.join(ghosts[:10])}")
         if not changed and any(v.get("ins") or v.get("del") or v.get("fmt") for v in claims.values()):
             errs.append(f"{os.path.basename(c)}: its delivery record claims changes, but the file holds no tracked change")
-    copies = list(views)
+    copies_of, copies = copies, list(views)
     for f in R.state(out)["files"]:   # recognised, though not listed: a reply letter, a second supplementary
         if f.get("docx") and f not in files:
             given[f["name"]] = Doc(os.path.join(pk, f["docx"]), before=True).paras
@@ -1338,6 +1375,7 @@ def check_copies(out, copies):
                 continue
             old, new = views[c], Doc(c)
             at = aligned(base, old.paras)
+            errs += not_made(final, FIELD[f["role"]], f["role"], copies_of[c], folded, at, old.paras, new.paras, os.path.basename(c))
             for r in final:
                 for x in r["actions"]:
                     e = x.get("code_edit") or {}

@@ -21,6 +21,11 @@ import os
 import shutil
 import subprocess
 import sys
+import uuid
+
+import yaml
+
+from check_invariants import is_input
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,6 +52,17 @@ def record(copy):
         return {}
 
 
+def named(figures):
+    """The picture files a figures.yaml names."""
+    try:
+        with open(figures, encoding="utf-8") as f:
+            spec = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return []                              # swap_figures says what is wrong with it
+    rows = spec.get("figures", spec) if isinstance(spec, dict) else spec
+    return [str(e["new_png"]) for e in rows or [] if isinstance(e, dict) and e.get("new_png")]
+
+
 def note_finished(copy):
     """Tell the record what the finished file is. Its time stays: other checks compare it with the run's later files."""
     rec, path = record(copy), copy + ".delivery.json"
@@ -68,21 +84,29 @@ def main():
     ap.add_argument("--source-root", default=".")
     ap.add_argument("--apa-allow", action="append", default=[], help="words of a paragraph that keeps its zeros (text accepted at Stage 1)")
     a = ap.parse_args()
-    if os.path.realpath(a.base) == os.path.realpath(a.copy):
+    if is_input(a.copy, a.base):
         sys.exit("the copy is the base file: refused")
+    pictures = [os.path.join(a.source_root, m) for m in named(a.figures)] if a.figures else []
+    taken = is_input(a.accepted, a.base, a.copy, a.figures, *pictures)
+    if taken or a.accepted.lower().endswith((".docx", ".docm", ".doc")):
+        sys.exit(f"--accepted names a file that is only read ({taken or a.accepted}): refused. Give the name of a new text file")
     if digest(a.copy) == record(a.copy).get("finished_sha256"):
         sys.exit("this copy is already finished: refused. Make a fresh one with redline.py first")
-    work = a.copy + ".finishing.docx"
+    mine = uuid.uuid4().hex[:8]                # names nobody else has, so no file of yours is in the way
+    work, text = f"{a.copy}.finishing-{mine}.docx", f"{a.accepted}.finishing-{mine}.txt"
+    accepted, a.accepted = a.accepted, text
     shutil.copyfile(a.copy, work)
     try:
         passes(a, work)
+        os.replace(text, accepted)
         try:
             os.replace(work, a.copy)
         except PermissionError:
             sys.exit(f"STOPPED: {a.copy} is open in another program. Close it and run this again; the copy is unchanged")
     finally:
-        if os.path.exists(work):
-            os.remove(work)
+        for left in (work, text):
+            if os.path.exists(left):
+                os.remove(left)
     note_finished(a.copy)
     print("finish_copy: all passes and checks done")
 

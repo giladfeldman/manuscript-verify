@@ -249,6 +249,10 @@ def _columns(rows):
     return out
 
 
+#: Columns that hold how many there are.
+COUNT_HEADER = re.compile(r"(?:n|no\.?|nr\.?|number(?: of .*)?|count|counts|frequency|frequencies|freq\.?|participants|people|sample size)$", re.I)
+
+
 def check_totals(tb, paras, F, docname):
     """A column whose `Total` cell does not equal the sum of the cells above it.
 
@@ -276,6 +280,24 @@ def check_totals(tb, paras, F, docname):
             F.ran("TBL-TOTAL-01",
                   para=(cell_anchor(tb, paras, tr, c, tok) or (None,))[0])
             total = sum(v for _, v in addends)
+            head_ = norm_header(rows[0][c] if c < len(rows[0]) else "")
+            counts = bool(COUNT_HEADER.match(head_))
+            nums = [v for _, v in addends]
+            whole = all("." not in (token(rows[r][c]) or ".") for r, _ in addends) and "." not in tok
+            percent = "%" in head_ or "percent" in head_ or "%" in printed
+            # NOT EVERY COLUMN ADDS UP. The overall mean, rate or SD lies between those of the
+            # groups, and `Overall` may head any statistic. Only a count, or a `Total` that
+            # cannot be such a middle value, is held to the sum.
+            middle = min(nums) - 1e-9 <= got <= max(nums) + 1e-9 or re.match(r"\s*(?:overall|all)\b", rows[tr][0] or "", re.I)
+            if not counts and middle:
+                if abs(total - got) > 1e-9:
+                    F.note(f"TBL-TOTAL-01 did not check {tok!r} in the {rows[tr][0].strip()!r} row of {_label(tb)} ({head_ or f'column {c + 1}'}): "
+                           f"it may be a mean or a rate, which is no sum")
+                continue
+            # A TABLE MAY SPLIT ONE SAMPLE TWICE (by gender, then by age). When the first rows
+            # add up to the total, the rest is another split of the same people.
+            if any(abs(sum(nums[:k]) - got) <= 1e-9 for k in range(2, len(nums))):
+                continue
             # THE PRINTED PRECISION IS THE TOLERANCE. Each addend is rounded before it is
             # printed, so a column of five one-decimal percentages can legitimately miss
             # its own total by a quarter of a point. Comparing exactly would report every
@@ -286,7 +308,8 @@ def check_totals(tb, paras, F, docname):
             # the tolerance arithmetic raises. `dec` counts what the author printed, which
             # is the question being asked.
             places = numfmt.dec(tok.replace(",", ""))
-            tol = len(addends) * 0.5 * 10 ** -places
+            # A count is not rounded, so one person too many is an error.
+            tol = 0 if whole and not percent and (counts or places == 0) else len(addends) * 0.5 * 10 ** -places
             if abs(total - got) <= tol + 1e-9:
                 continue
             fixed = _regroup(numfmt.fmt_like(str(total), tok.replace(",", "")), tok)

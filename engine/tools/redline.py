@@ -2154,6 +2154,12 @@ def _unplaced(e, paras, new_cid, why):
     return True
 
 
+def _story(name, p):
+    """The body, one note, one text box ... that a paragraph belongs to."""
+    own = next((a for a in p.iterancestors() if a.tag in (q("footnote"), q("endnote"), q("comment"), q("txbxContent"))), None)
+    return name, None if own is None else own.getroottree().getpath(own)
+
+
 def apply_block_edit(e, paras, roots, counter, new_cid, texts=None):
     """One `block:` edit. Returns (n_ins, n_del, reason_it_failed).
 
@@ -2190,13 +2196,13 @@ def apply_block_edit(e, paras, roots, counter, new_cid, texts=None):
         return None
 
     # A SHORT ANCHOR INSIDE A LONGER NUMBER NAMES ANOTHER PLACE: `Table 3` first matches the
-    # caption of `Table 30`, and that table would be struck. A long anchor is the cut-off
-    # beginning of its paragraph and may end inside a number.
+    # caption of `Table 30`, and that table would be struck. At any length: an anchor cut off
+    # inside a number has to be cut at a space.
     for key, occ in (("anchor" if op == "delete" else "after", "occurrence"),
                      *((("until", "until_occurrence"),) if op == "delete" else ())):
         a = spec.get(key)
         k = find(a, spec.get(occ, 1)) if a else None
-        if k is not None and len(a) < 60 and not docxtext.whole_matches(view[k], a):
+        if k is not None and not docxtext.whole_matches(view[k], a):
             return 0, 0, (f"`block.{key}` {a!r} is only part of a longer number there "
                           f"({view[k][:60]!r}); quote more of the paragraph that is meant")
 
@@ -2224,6 +2230,12 @@ def apply_block_edit(e, paras, roots, counter, new_cid, texts=None):
             if end is None or end < start:
                 return 0, 0, (f"block end anchor not found after the start: "
                               f"{spec['until'][:60]!r}")
+            # A footnote comes after the whole body in this list, so an end found there would
+            # take everything from the start to the end of the body with it.
+            if _story(name, p0) != _story(*paras[end]):
+                return 0, 0, (f"the block begins in one part of the document and ends in another "
+                              f"(body, header, one footnote, one text box): {spec['until'][:60]!r} "
+                              f"names a place elsewhere; quote more of the last paragraph, or give `until_occurrence`")
         # A WITHHELD BLOCK EDIT ANCHORS ITS COMMENT AND CHANGES NOTHING. The anchor is
         # resolved, so the finding sits exactly where the change would have gone, with the same
         # NOT APPLIED banner a withheld replacement carries. Refusing the whole document
@@ -4244,6 +4256,10 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None, ove
         cur = per_id.setdefault(spec["id"], _row())
         if spec.get("replace") is not None or spec.get("format"):
             cur["proposes_change"] = True
+        # WHAT IT WROTE, so that a later check can look for the words and not only for the id.
+        if isinstance(spec.get("replace"), str) and not spec.get("withheld") and not spec.get("_no_revision") and not spec.get("choice"):
+            if spec["replace"] not in cur.setdefault("wrote", []):
+                cur["wrote"].append(spec["replace"])
     # BLOCK EDITS ARE SET FROM THE BLOCK LIST, NOT FROM `comment_specs`. Reading
     # `spec.get("block")` above covered them too — and subsumed this loop, which the
     # mutation harness reported as a dead line rather than letting it ship as decoration

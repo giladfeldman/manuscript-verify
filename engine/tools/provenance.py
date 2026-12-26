@@ -194,7 +194,6 @@ _POWER = re.compile(r"(?<![\w.])(-?(?:\d+(?:\.\d+)?|\.\d+))\s*[×x*·⋅]\s*10"
                     r"(?:\s*\^\s*\{?([-+]?\d+)\}?|([-+]\d+)|([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))")
 _PLAIN = re.compile(r"(?P<group>\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?)"
                     r"|(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?")
-_THIN = re.compile(r"(?<=\d)[\u00a0\u2009\u202f](?=\d{3}(?!\d))")
 #: Digits that are part of a statistic's NAME, not a value: η2, R2, χ2, BF10.
 _SYMBOL_DIGITS = re.compile(r"(?:[ηωεχτσ]p?2[pg]?|[rgif]2|(?:eta|omega|chi|epsilon)p?2p?"
                             r"|bf(?:10|01))$", re.I)
@@ -207,7 +206,7 @@ def numbers(text, csv=False):
     reading of a comma, because in a table row it may separate two cells. `S3` and `H2` are
     labels: they carry `ident` and match only as a whole.
     """
-    t = _THIN.sub(",", (text or "").translate(MINUS))
+    t = docxtext.grouped((text or "").translate(MINUS))
     out, taken = [], []
     for m in _POWER.finditer(t):
         exp = m.group(2) or m.group(3) or m.group(4).translate(_SUPERS)
@@ -263,9 +262,16 @@ _NAMED = re.compile(r"\b(table|figure|study|studies|experiment|model|step|item|t
 #: What a printed name counts: `Table S5`, `Studies 1 and 2`, `Hypothesis 3`, `Stage 2`.
 _NAME = re.compile(r"\b(table|fig(?=\.|ure)|stud(?=y|ies)|experiment|hypothes(?=[ie]s)|stage|"
                    r"appendi(?=x|c)|section|equation|panel)[a-z]*\.?\s+"
-                   r"(?:S?\d+[a-z]?\s*(?:,|and|or|to|through|&|-)\s*(?:and\s+)?)*[A-Z]?$", re.I)
+                   r"(?P<list>(?:S?\d+[a-z]?\s*(?:,|and|or|to|through|&|-)\s*(?:and\s+|or\s+)?)*)[A-Z]?$", re.I)
+_PLURAL = re.compile(r"\b(?:tables|figures|figs|studies|experiments|hypotheses|stages|appendices|sections|"
+                     r"equations|panels)\b(?:[\sS\d,&-]|[a-z]\b|and\b|or\b|to\b|through\b)*$", re.I)
 #: `Smith (1999)`, `Smith & Jones, 1999`, `(Smith et al., 1999`.
 _CITED = re.compile(r"(?:\bet al\.?|\b[A-Z][\w'’-]*[a-z][\w'’-]*),?\s*\(?$")
+
+
+_P_HEAD = re.compile(r"\bp(?:[ -]?values?)?\s*:\s*(?:(?:yates|fisher(?:['’]s)?(?: exact)?|(?:un)?corrected|(?:un)?adjusted|raw|holm"
+                     r"|bonferroni|fdr|bh|by|hochberg|benjamini\S*|exact|chi-?square|pearson|likelihood ratio|(?:one|two)-(?:sided|tailed))"
+                     r"\s*[=<>≤≥]\s*(?:-?[\d.]+(?:e-?\d+)?\s*,\s*(?:and\s+)?)?)+$", re.I)
 
 
 def _name_kind(text, n):
@@ -275,10 +281,15 @@ def _name_kind(text, n):
     has nothing to quote for it. It is held to the quote or the `derivation` only where it
     takes the place of another name of its kind.
     """
-    t = _THIN.sub(",", (text or "").translate(MINUS))
+    t = docxtext.grouped((text or "").translate(MINUS))
     m = _NAME.search(t[:n.start])
-    if m:
-        return m.group(1).lower()
+    if m and re.fullmatch(r"\d{1,3}|S\d{1,3}", n.token, re.I) or m and m.group(1).lower() == "section":
+        # `Studies 1 and 3` names two; in `In Study 1, 92 people` and `In Studies 1 and 2, 92 people` the 92 is a value.
+        listed = m.group("list")
+        after = t[n.start + len(n.token.lstrip("sS")):]
+        if not listed or _PLURAL.search(m.group(0).rstrip("S")) and (
+                not listed.rstrip().endswith(",") or re.match(r"[a-z]?\s*(?:,|\)|;|\.(?!\d)|:|$|and\b|or\b|&|-)", after)):
+            return m.group(1).lower()
     if (n.ident is None and re.fullmatch(r"(?:1[5-9]|20)\d\d", n.token)
             and _CITED.search(t[:n.start]) and re.match(r"[a-z]?\s*[);,\]]", t[n.start + 4:])):
         return "year"
@@ -291,15 +302,16 @@ def _labels(text, n):
     `=p` for `p = .04`, `(F:1` for a second degree of freedom, `[0` for a lower bound, and
     the nearest words (`<women` for `40 women`, `>mean` for `mean was 3.2`).
     """
-    t = _THIN.sub(",", (text or "").translate(MINUS))
+    t = docxtext.grouped((text or "").translate(MINUS))
     before = t[:n.start]
     if before.endswith("-") and n.token.startswith("-"):
         before = before[:-1]
     m = re.search(r"([^\s=<>≤≥()\[\],;]+)\s*(?:\([^()]*\))?\s*[=<>≤≥≈~]+\s*$", before)
     if m:
-        # `FDR-adjusted p: Yates = .161, Fisher = .140`: both are values of p.
-        head = re.search(r"(\w+)\s*:\s*[^\W\d]\w*\s*=[^:]*$", re.split(r"[;\n]", before)[-1])
-        return {"=" + m.group(1)} | ({"=" + head.group(1)} if head else set())
+        # `FDR-adjusted p: Yates = .161, Fisher = .140`: both are values of p. The names between the
+        # heading and the number must all be ways to get a p, so `p: Yates = .03, V = .16` gives no p of .16.
+        head = _P_HEAD.search(re.split(r"[;\n]", before)[-1])
+        return {"=" + m.group(1)} | ({"=p"} if head else set())
     m = re.search(r"([^\s()\[\]]+)\s*\(\s*([-\d.,\s]*)$", before)
     if m:
         return {f"({m.group(1)}:{m.group(2).count(',')}"}
@@ -393,7 +405,8 @@ def unsupported(e, extra=()):
     have = [(n, _labels(t, n)) for t in texts for n in numbers(t, csv)]
     worded = [n for t in texts for n in _written_out(t)]
     derivation = e.get("derivation") or ""
-    named = numbers(derivation) + _written_out(derivation)
+    said = _LOCATOR.sub(" ", derivation)       # the 12 of `missing.txt:12` is a place, not a value
+    named = numbers(said) + _written_out(said)
     out = []
     for find, text in pairs:
         had = numbers(find)
@@ -588,42 +601,75 @@ def _sentences(text):
     return [x for x in re.split(r"(?<=[.!?])\s+(?=[A-Z“\"])", text or "") if x.strip()]
 
 
+def _clauses(text):
+    return [x for x in re.split(r"[;,:]\s|(?<=[.!?])\s|\b(?:and|but|while|whereas|although)\b", text or "") if x.strip()]
+
+
+def _is_direction(w):
+    return bool(_NOT.match(w)) or any(a.match(w) or b.match(w) for _n, a, b, _o in _FAMILIES)
+
+
+def _content(t):
+    """What a sentence is about: its words without direction, negation and small words."""
+    return {_stem(w.group(0)) for w in _WORD.finditer(t) if not _PASS.match(w.group(0)) and not _is_direction(w.group(0))
+            and w.group(0).lower() not in ("we", "i", "it", "they", "here", "there")}
+
+
+def _close(old, new):
+    """Is `new` still recognisably the sentence `old`? Half of the words of the old one are kept, or most of what the new one is about is old."""
+    a, b = _content(old), _content(new)
+    if not a or not b:
+        return True
+    words = lambda t: collections.Counter(w.group(0).lower() for w in _WORD.finditer(t) if not _is_direction(w.group(0)))   # noqa: E731
+    was = words(old)
+    return 2 * sum((was & words(new)).values()) >= sum(was.values()) or len(a & b) >= .7 * len(b)
+
+
 def _same_sentence(find, replace, row):
-    """Does the turned word stand in a sentence that is still recognisably the old one?
-
-    A sentence written anew says something else, so its words are not the old ones turned.
-    Recognisable: half of the old sentence's words are kept, or most of the new one's are old.
-    """
-    def words(t):
-        return {_stem(w.group(0)) for w in _WORD.finditer(t) if not _PASS.match(w.group(0))
-                and w.group(0).lower() not in ("we", "i", "it", "they", "here", "there")
-                and not _NOT.match(w.group(0))
-                and not any(a.match(w.group(0)) or b.match(w.group(0)) for _n, a, b, _o in _FAMILIES)}
-
+    """Does the turned word stand in a sentence that is still recognisably the old one? A sentence written anew says something else."""
     def holds(t):
         states, stems, _n = _claims(t)
         if isinstance(row, State):
             return any(x.family == row.family for x in states)
         return any(st == row[0] for st, _neg in stems)
-
-    for new in filter(holds, _sentences(replace)):
-        for old in filter(holds, _sentences(find)):
-            a, b = words(old), words(new)
-            if not a or not b or len(a & b) >= .5 * len(a) or len(a & b) >= .7 * len(b):
-                return True
-    return False
+    return any(_close(old, new) for new in filter(holds, _sentences(replace)) for old in filter(holds, _sentences(find)))
 
 
-def direction_changes(find, replace):
-    """`_turned`, without what is only said differently and what stands in a new sentence."""
+def _turned_plainly(find, replace):
+    """`_turned`, without what is only said differently (`did not find X`, `did not find support for X`)."""
     plain = _plainer(find), _plainer(replace)
     turned = _turned(*plain)
     if not turned:
-        return []
-    texts, rows = ((find, replace), _turned(find, replace))
-    if not rows:
-        texts, rows = plain, turned
-    return [(text, s) for text, s in rows if _same_sentence(*texts, s)]
+        return [], plain
+    rows = _turned(find, replace)
+    return (rows, (find, replace)) if rows else (turned, plain)
+
+
+def direction_changes(find, replace):
+    """`_turned` over the whole text, over each sentence against the old one it comes from, and over each clause that is about the same.
+
+    The words of a whole text can balance: `The effect was higher. The cost was lower.` holds the same words after both were turned.
+    """
+    rows, texts = _turned_plainly(find, replace)
+    out = [r for r in rows if _same_sentence(*texts, r[1])]
+    sentences = _sentences(find), _sentences(replace)
+    clauses = [(_clauses(o), _clauses(n)) for n in sentences[1] for o in sentences[0] if _close(o, n)]
+    for (old, new), same in ((sentences, _close), *((c, lambda a, b: bool(_content(a)) and _content(a) == _content(b)) for c in clauses)):
+        if len(old) < 2 and len(new) < 2:
+            continue
+        for n in new:
+            near = [o for o in old if same(o, n)]
+            most = max([len(_content(o) & _content(n)) for o in near] or [0])
+            near = [o for o in near if most and len(_content(o) & _content(n)) == most]
+            found = [_turned_plainly(o, n)[0] for o in near]
+            if found and all(found):                      # an old sentence that said the same clears it
+                out += found[0]
+    seen, uniq = set(), []
+    for text, s in out:
+        if text not in seen:
+            seen.add(text)
+            uniq.append((text, s))
+    return uniq
 
 
 def _turned(find, replace):
@@ -1341,6 +1387,52 @@ def _document_problem(eid, ref, loc, quote, paras):
     return None
 
 
+def _finished_problems(eid, e, extra, paras):
+    """What the edit makes of the SENTENCE it stands in, where `find` alone does not show it.
+
+    Striking the `-` of `r = -.30`, or the `not` of `did not differ`, writes no number and no
+    claim of its own, and still prints another number and the opposite claim.
+    """
+    find, new = e.get("find"), e.get("replace")
+    if not paras or not find or new is None:
+        return []
+    if e.get("all"):
+        places = [(i, j) for i, t in enumerate(paras) for j in docxtext.whole_matches(t, find)][:200]
+    else:
+        places = [docxtext.resolve(paras, find, e.get("occurrence") or 1)]
+    quote = e.get("source_quote") or ""
+    done = set()
+    for place in filter(None, places):
+        t, (i, j) = paras[place[0]], place
+        if docxtext.cuts_number(t, j, j + len(find)):
+            continue                    # the engine refuses that place and says why
+        lo = max([m.end() for m in _STOP.finditer(t, 0, j)] or [0])
+        hi = min([m.start() for m in _STOP.finditer(t) if m.start() >= j + len(find) - 1] or [len(t)])
+        hi = max(hi, j + len(find))
+        before, after = t[lo:hi], t[lo:j] + new + t[j + len(find):hi]
+        if (before, after) in done:
+            continue
+        done.add((before, after))
+        count = lambda x, ns: sum((x.value, x.ident) == (n.value, n.ident) for n in ns)      # noqa: E731
+        old, now, piece = numbers(before), numbers(after), numbers(new)
+        derivation = _LOCATOR.sub(" ", e.get("derivation") or "")
+        shown = [n for x in (quote, *extra, derivation) for n in numbers(x)]
+        made = [n for n in now if count(n, now) > count(n, old) and not count(n, piece)
+                and not any(_supports(s, n) for s in shown)]
+        if made:
+            return [f"{eid}: makes the sentence print {made[0].token!r} ({after[:90]!r}), which is not in the source it quotes "
+                    f"nor named in its `derivation`. Take the whole number into `find`, and quote the line that shows it."]
+        if not direction_changes(find, new):
+            bare = quote.replace(find, " ") if len(find.split()) > 2 else quote
+            bad = _direction_problems(eid, dict(e, find=before, replace=after, source_quote=bare))
+            if bad:
+                return bad
+    return []
+
+
+_STOP = re.compile(r"(?<=[.!?])\s+(?=[A-Z“\"])")
+
+
 def unquoted(edits, root, paras=None):
     """Every cited quote this tool could not confirm is verbatim in the source it names.
 
@@ -1375,7 +1467,8 @@ def unquoted(edits, root, paras=None):
                 extra += got
                 bad += [f"{eid}: its `derivation` cites {name}:{lo}, and {why}"] if why else []
             unmet = _number_problems(eid, e, extra, final=True)
-            out += unmet + (bad if unmet else [])
+            out += unmet + bad
+        out += _finished_problems(eid, e, extra if places else (), paras)
         # THE DOCUMENT IS RESOLVED AS THE DOCUMENT, NEVER AS A PATH UNDER `root`. Falling
         # through to the file branch would let a manuscript-sourced quote be "confirmed"
         # by any file that happened to share the name, and — worse — a value could source

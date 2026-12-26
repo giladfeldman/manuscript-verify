@@ -27,7 +27,7 @@ python -m pip install -r requirements.txt
 python install.py --tools
 ```
 
-Without git: download the ZIP file from the GitHub page, unpack it, open a terminal in that folder and run the last two lines.
+Without git: download the ZIP file from the GitHub page, unpack it, open a terminal in that folder and run the last two lines, the last one as `python install.py`: `--tools` fetches two of the tools with git, so it needs git and [Node.js](https://nodejs.org).
 
 effectcheck is installed from within R:
 
@@ -47,7 +47,7 @@ The blind reads always use the account that you signed in with in Claude Code. `
 - It changes nothing else: no administrator rights, no background program, no change to the PATH.
 
 A skill of the same name that this installer did not make is left alone; `--replace` moves it to the backup folder first.
-- When `--tools` was asked for and failed, the installer says so and ends with exit code 3; the skill itself is installed.
+- When `--tools` was asked for and failed, the installer says so and ends with exit code 3; the skill itself is installed and works without them. The copy it replaced is in the backup folder.
 
 ## Update
 

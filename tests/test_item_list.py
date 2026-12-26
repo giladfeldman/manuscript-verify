@@ -791,7 +791,8 @@ def test_an_f_of_zero_or_one_digit_proves_nothing():
 
 
 def test_the_original_may_print_the_same_f_shorter():
-    assert not I.ours(["Mind 1 210 52.47"], ["F(1, 210) = 52.5"])(("1", "210", "52.47"))
+    assert I.ours(["F(1, 210) = 52.47"], [])(("1", "210", "52.47")), "without the original article it is our own"
+    assert not I.ours(["F(1, 210) = 52.47"], ["F(1, 210) = 52.5"])(("1", "210", "52.47"))
 
 
 @pytest.mark.parametrize("t,n", [("\u03b72 = .20 [.11, .29]", 1), ("\u03b72 = .20, 95% CI .11 to .29", 1), ("\u03b72 = .20, 95% CI [.11, .29]", 0), ("\u03b72 = .20, p = .03", 0)])

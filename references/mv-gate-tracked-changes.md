@@ -15,7 +15,8 @@ manuscript. So **the review copy is the main result of a run, not an extra.**
    headings), then checks that rejecting all changes gives back the source.
 3. `redline.py` checks the numbers inside inserted paragraphs and tables itself. `assets/finish/check_block_provenance.py --root <dir> edits.yaml` is a
    preview of that check, before step 1.
-4. `open_read.py delivered`: every correction of the list has arrived.
+4. `open_read.py delivered`: every correction of the list has arrived, in the paragraph it names, as a tracked change and not only as a
+   comment, with the new words still in the copy.
 
 Do not copy these programs into a run folder: an old copy lacks later repairs. `templates/edits_common.py` helps to write the edit list.
 
@@ -49,12 +50,16 @@ beside it do not determine the interval, the comment says exactly what was missi
 - A table, figure, study or hypothesis number, a citation year or an id that takes the place of another must be named in the quote or the
   `derivation` ("Figure S1: numbering of the supplement"). Naming it is enough.
 - A turned direction word (higher/lower, more/less) or an added or dropped "not" needs support in the quote or a stated reason, in a
-  sentence that keeps at least half of its old words.
+  sentence that keeps at least half of its old words. Sentences and parts of a sentence are compared one by one, so claims that trade
+  places are seen.
+- The sentence that a small edit makes, not only the edit: taking out `-`, `not` or a point can make another number or claim.
+- A block ends in the same part of the file as it starts (main text, notes, header), and its anchors are never a part of a longer number.
 - An edit that changes only the format needs `what` or `why`, not a data source.
-- A quote or `find` never matches a part of a longer number. `all: true` prints how many places it left alone for that reason.
+- A quote or `find` never matches a part of a longer number, also one written `12 345` or `3 × 10-5`. `all: true` prints how many places it left alone for that reason.
 - A copy that somebody changed since it was made is not replaced, unless you pass `--overwrite`.
 - Changes carry the time of the run; the environment variable `SOURCE_DATE_EPOCH` fixes it, for a build that must come out the same twice.
-- `finish_copy.py` replaces the copy only when every step succeeded, and refuses to run a second time on the same copy.
+- `swap_figures.py` moves text that shares a run with a picture out of the way, and its check fails when a picture takes text along.
+- `finish_copy.py` never writes the accepted text over a file that is read, and replaces the copy only when every step succeeded, and refuses to run a second time on the same copy.
 
 **Not checked by code, so read these yourself:** whether the quoted line is the right one and the arithmetic is right; other changed
 words, names and units, also two names that changed places; a "not" that moved to another clause; numbers written as words;

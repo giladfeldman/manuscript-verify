@@ -41,6 +41,8 @@ def run(cmd):
 
 
 def tools_folder(home):
+    if os.environ.get("MV_CONFIG") and home == Path.home().resolve():   # beside the settings file, which is where the skill looks (engine/tools/connect.py)
+        return Path(os.environ["MV_CONFIG"]).expanduser().resolve().parent
     base = os.environ.get("APPDATA" if os.name == "nt" else "XDG_CONFIG_HOME") if home == Path.home().resolve() else None   # this user's own, not another home's
     return Path(base or (home / "AppData" / "Roaming" if os.name == "nt" else home / ".config")) / NAME
 

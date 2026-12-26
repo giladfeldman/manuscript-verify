@@ -289,21 +289,22 @@ _CHI = r"(?:χ|\b[Cc]hi|(?<!\w)X(?=\s*2))\s*-?\s*(?:2|squared?)?"
 # is counted as unchecked. `; p = .84` and `; d = 0.06, p = .84` still belong to the t.
 _NEXT_TEST = (r"(?!;(?!\s*[^\s;,]{1,6}\s*[(<>=≤≥]))"
               r"(?!\b(?:but|whereas|while|although|and\s+(?:the|an?)|correlation|(?<!tailed\s)(?<!sided\s)tests?"
-              r"|Mann|Fisher|Wilcoxon|Sobel|Kruskal|Friedman|McNemar)\b)")
+              r"|Mann|Fisher|Wilcoxon|Sobel|Kruskal|Friedman|McNemar)\b)"
+              r"(?!(?<![A-Za-z])(?:[zZUWHQFtX]|χ)\s?[2²]?\s*(?:[(\[][^()\[\]]{0,40}[)\]])?\s*[<>=≤≥])")     # `z = 4.00, p < .001`: the p is z's
 # `p < 10^-4`: a power of ten with nothing before it.
 _TEN = r"10\s*(?:\^\s*[-+]?\d+|[-+⁻][\d⁰¹⁴-⁹]+)"
 _P = (rf"(?:(?![.!?]\s+[A-Z])(?![Ftr]\[){_NEXT_TEST}[^)]){{0,40}}?(?<!\w)(?P<claim>(?P<sym>[pP](?:[ -]values?)?)\s*"
       rf"(?P<op>{_OP})\s*(?P<p>{_TEN}|\d*\.?\d+{_EXP}){_END})")
 
 
-def _stat(sign=""):
-    return rf"(?P<sop>{_OP})\s*(?P<stat>{sign}{_NUM}){_END}"
+def _stat(sign="", loose=""):
+    return rf"(?P<sop>{_OP})\s*{loose}(?P<stat>{sign}{_NUM}){_END}"
 
 
 P_PATTERNS = [
     ("F", re.compile(r"\bF" + _F_DF + _stat() + _P)),
-    ("t", re.compile(r"\bt" + _OPEN + rf"(?P<df1>{_DF})" + _CLOSE + _stat("-?") + _P)),
-    ("r", re.compile(r"\br" + _OPEN + rf"(?P<df1>{_DF})" + _CLOSE + _stat("-?") + _P)),
+    ("t", re.compile(r"\bt" + _OPEN + rf"(?P<df1>{_DF})" + _CLOSE + _stat("-?", "(?:-\\s+)?") + _P)),      # `= - 0.20`: the sign is not needed
+    ("r", re.compile(r"\br" + _OPEN + rf"(?P<df1>{_DF})" + _CLOSE + _stat("-?", "(?:-\\s+)?") + _P)),
     ("chi2", re.compile(_CHI + _OPEN + rf"(?P<df1>{_DF})\s*(?:,\s*[Nn]\s*=\s*{_DF})?"
                         + _CLOSE + _stat() + _P)),
 ]
@@ -596,6 +597,12 @@ def check_pvalues(paras, F, alpha):
                 tail = re.match(r"[\d.,eE]*\d", t[q.end():])
                 unread.append((i, paras[i][stats[-1].start():
                                            q.end() + (tail.end() if tail else 0)]))
+            elif not any(a < q.start() and b > lo for a, b in read):
+                # `p = .002, t(38) = 0.20`: the test comes after its p, and no pattern reads that order.
+                after = re.compile(r"[\d.eE-]*\s*[,;(]\s*(?:with\s+)?").match(t, q.end())
+                stat = after and STAT_SHAPED.match(t, after.end())
+                if stat and not any(a <= stat.start() < b for a, b in read) and not P_SHAPED.search(t[stat.end():stat.end() + 25]):
+                    unread.append((i, paras[i][q.start():stat.end()]))
             prev = q.end()
     if unread:
         F.note(f"COH-PVAL-01 did not check {len(unread)} p value(s) printed with a test "

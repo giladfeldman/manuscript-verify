@@ -254,12 +254,32 @@ def swap(review, spec, source_root):
             raise SystemExit(f"{e['id']}: {e['old_media']} is used {len(blips)} times; expected once")
         return next(a for a in blips[0].iterancestors() if a.tag == q(W, "r"))
 
+    def alone(run, e):
+        """The run with the picture and nothing else: text, tabs, notes and other pictures of the same run move into runs beside it, with its format."""
+        blip = next(b for b in run.iter(q(A, "blip")) if b.get(q(R, "embed")) == rid_of[e["old_media"]])
+        child = next(a for a in blip.iterancestors() if a.getparent() is run)
+        if any((t.text or "").strip() for t in child.iter(q(W, "t"))) or len(list(child.iter(q(A, "blip")))) > 1:
+            raise SystemExit(f"{e['id']}: {e['old_media']} is grouped with text or with another picture; change it by hand in Word")
+        rest = [c for c in run if c is not child and c.tag != q(W, "rPr")]
+        if not rest:
+            return run
+        props, at = run.find(q(W, "rPr")), list(run).index(child)
+        for side, place in (([c for c in run if c in rest and list(run).index(c) < at], run.addprevious), ([c for c in run if c in rest and list(run).index(c) > at], run.addnext)):
+            if side:
+                r = etree.Element(q(W, "r"))
+                if props is not None:
+                    r.append(copy.deepcopy(props))
+                r.extend(side)
+                place(r)
+        return run
+
     for e in spec:
         act = action(e)
         if act == "swap":
             old_run = old_run_of(e)
             if in_tracked(old_run, "ins") or in_tracked(old_run, "del"):
                 raise SystemExit(f"{e['id']}: picture is already inside a tracked change")
+            old_run = alone(old_run, e)
             new_rid, name, (wpx, hpx) = add_png(e)
             # new run: same picture frame, new image; width kept, height from the new aspect ratio
             new_run = copy.deepcopy(old_run)
@@ -295,6 +315,7 @@ def swap(review, spec, source_root):
             if in_tracked(old_run, "del"):                              # redline's block deletion already covers it
                 print(f"   {e['id']}: {e['old_media']} already deleted with its caption and note (redline block)")
                 continue
+            old_run = alone(old_run, e)
             parent = old_run.getparent(); pos = parent.index(old_run)
             dl = tracked("del"); parent.remove(old_run); dl.append(old_run)
             cid = comment([f"[{AUTHOR} | TIER 2 | {e['id']}] {e['what']}", f"CHANGE: figure {e['old_media']} deleted",
@@ -361,7 +382,7 @@ def check(base, review, spec, source_root="."):
     swap_map = {e["old_media"]: media_name(e) for e in swaps}
     deleted = {e["old_media"] for e in dels}; inserted = [media_name(e) for e in inss]
     new_entries = swaps + inss
-    if not spec or not b:                                                            # never pass on nothing
+    if not spec or not b and not inss:                                               # never pass on nothing
         print(f"pictures: nothing to check (spec {len(spec)}, base pictures {len(b)})"); return 1
     ok1 = rej == b
     ok2 = [x for x in acc if x not in inserted] == [swap_map.get(x, x) for x in b if x not in deleted] and \
@@ -384,6 +405,13 @@ def check(base, review, spec, source_root="."):
     cnt = [Counter(x.get(q(W, "id")) for x in rd.iter(q(W, t))) for t in ("commentRangeStart", "commentRangeEnd", "commentReference")]
     all_ids = set().union(*cnt)
     ok7 = all(c[i] == 1 for c in cnt for i in all_ids)                              # one start, end, reference per id
+    # A picture goes alone: a struck run with words, tabs or notes in it takes the authors' text along.
+    ours = deleted | set(swap_map)
+    kept = ("rPr", "drawing", "pict", "object", "lastRenderedPageBreak")
+    mixed = [r for d in rd.iter(q(W, "del")) if d.get(q(W, "author")) == AUTHOR for r in d.iter(q(W, "r"))
+             if any(os.path.basename(rm.get(b.get(q(R, "embed")), "")) in ours for b in r.iter(q(A, "blip"))) and any(c.tag not in {q(W, k) for k in kept} and not str(c.tag).endswith("}AlternateContent") for c in r)]
+    if mixed:
+        print(f"pictures: {len(mixed)} deleted picture(s) take text or another part of the same run with them"); return 1
     rid_new = {os.path.basename(t): r for r, t in rm.items()}
     ok9 = ok10 = ok12 = ok13 = True
     for e in new_entries:

@@ -149,3 +149,9 @@ def test_the_installed_folder_has_the_permissions_of_its_neighbours(package, tmp
     (skills / "other").mkdir()
     who = [subprocess.run(["icacls", str(skills / n)], capture_output=True, text=True, creationflags=0x08000000).stdout.replace(str(skills / n), "") for n in (I.NAME, "other")]
     assert who[0].split("\n\n")[0].split() == who[1].split("\n\n")[0].split()
+
+
+def test_tools_go_where_the_skill_looks_for_them(tmp_path, monkeypatch):
+    monkeypatch.setenv("MV_CONFIG", str(tmp_path / "elsewhere" / "config.yaml"))
+    assert I.tools_folder(I.Path.home().resolve()) == (tmp_path / "elsewhere").resolve()
+    assert I.tools_folder(tmp_path) != (tmp_path / "elsewhere").resolve(), "another home keeps its own"

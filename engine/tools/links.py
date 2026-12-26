@@ -70,19 +70,37 @@ PROXY = re.compile(r"^https?://(?:[^/?#@]*@)?[^/?#]*(ezproxy|\.eproxy\.|proxy\.l
                    r"|^https?://[^?#]*/?(login\?qurl=)", re.I)
 
 # Parts of an address that open something for whoever holds them. They are needed to open the link and have no place in a report.
-KEY = re.compile(r"(?i)((?:^|[?&;#])(?:view(?:_|%5f)only|[\w%-]*(?:token|secret|passw(?:or)?d|pwd|key|signature|credentials?)|sv?sig|sig|auth|code)(?:=|%3d))[^&;#\s]*")
+PARAMETER = re.compile(r"(?i)(?:^|[?&;#]|%3f|%26|%23)([^=&;#?\s]+?)(?:=|%(?:25)*3d)([^&;#\s]*)")
+KEY_NAME = re.compile(r"(?i)view_only|.*(?:token|secret|passw(?:or)?d|pwd|key|signature|credentials?)|sv?sig|sig|auth|code")
 USER = re.compile(r"(?i)^(https?://)[^/?#@]*@")
+
+
+def _decoded(text):
+    """`%76iew%5Fonly` as `view_only`, also when it was encoded twice."""
+    for _ in range(3):
+        text, was = urllib.parse.unquote(text), text
+        if text == was:
+            break
+    return text
+
+
+def _keys(url):
+    """[(name, start and end of the value)] of the parameters that open something, whichever way their names are written."""
+    return [(name, m.start(2), m.end(2)) for m in PARAMETER.finditer(url) for name in [_decoded(m[1]).lower()] if KEY_NAME.fullmatch(name)]
 
 
 def shown(url):
     """An address as a report may print it: without a password, a token or a view-only key."""
-    return KEY.sub(r"\1***", USER.sub(r"\1***@", str(url)))
+    url = USER.sub(r"\1***@", str(url))
+    for _name, a, b in reversed(_keys(url)):
+        url = url[:a] + "***" + url[b:]
+    return url
 
 
 def up_to_key(url):
     """The part of a printed address that a finding may quote and a comment can be pinned to: it ends where the first key begins."""
-    m = USER.match(url) or KEY.search(url)
-    return url[:m.end(1)] if m else url
+    m, keys = USER.match(url), _keys(url)
+    return url[:m.end(1)] if m else url[:keys[0][1]] if keys else url
 
 
 def split(url):
@@ -96,7 +114,7 @@ def split(url):
 
 
 def view_only(url):
-    return "view_only=" in urllib.parse.unquote(url).lower()
+    return any(name == "view_only" for name, _a, _b in _keys(url))
 
 
 NOT_PUBLIC = "not opened: "

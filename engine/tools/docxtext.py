@@ -401,6 +401,17 @@ _GROUP_LEFT = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})*,$")
 _GROUP_RIGHT = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})*$")
 
 
+_THIN = re.compile(r"(?<=\d)[\u00a0\u2009\u202f](?=\d{3}(?!\d))")
+_SPACED = re.compile(r"(?<=[=<>≤≥])\s*[−–—‑-]?\d{1,3}(?: \d{3})+(?![\d.]*\d)")
+
+
+def grouped(text):
+    """`text` with a comma where a space groups the thousands, every character in its place: `10\u202f000` anywhere, and
+    `10 000` behind a sign such as `=` (elsewhere two numbers may stand side by side)."""
+    text = _THIN.sub(",", text)
+    return _SPACED.sub(lambda m: re.sub(r"(?<=\d) (?=\d)", ",", m[0]), text)
+
+
 def cuts_number(text, start, end):
     """Does `text[start:end]` begin or end INSIDE a number, or leave its minus sign behind?
 
@@ -411,6 +422,7 @@ def cuts_number(text, start, end):
     """
     if start >= end:
         return False
+    text = grouped(text)
     first, last, before = text[start], text[end - 1], text[:start]
     if first.isdigit() or (first == "." and text[start + 1:start + 2].isdigit()):
         if before[-1:].isdigit() or before[-1:] == "." and first.isdigit() and (
@@ -425,7 +437,9 @@ def cuts_number(text, start, end):
             return True
     if last.isdigit():
         after = text[end:]
-        if re.match(r"\d|\.\d|[eE][-+]?\d", after):
+        if re.match(r"\d|\.\d|[eE][-+]?\d|\s*[×x*·⋅]\s*10\s*[-^−⁻⁺⁰¹²³⁴-⁹]", after):
+            return True
+        if re.search(r"\d\s*[×x*·⋅]\s*10$", text[:end]) and re.match(r"\s*[-^−⁻⁺⁰¹²³⁴-⁹]", after):
             return True
         if re.match(r",\d{3}(?!\d)", after) and _GROUP_RIGHT.search(text[:end]):
             return True
