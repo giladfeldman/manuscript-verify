@@ -215,3 +215,19 @@ def test_the_defining_equation_holds_at_more_than_one_numerator_df(row):
                 assert ncf.cdf(f, df1, df2, 0.0) <= target + 1e-9
             else:
                 assert abs(ncf.cdf(f, df1, df2, ncp) - target) < 1e-6
+
+
+def test_printed_range_reads_scientific_notation_at_its_own_precision():
+    assert E.printed_range("5e-3") == pytest.approx((.0045, .0055))
+    assert E.printed_range("1.2e3") == pytest.approx((1150, 1250))
+    assert E.printed_range("1,024") == pytest.approx((1023.5, 1024.5))
+
+
+def test_no_line_of_the_module_is_garbled():
+    """Half sentences pasted twice made this file claim something it does not do."""
+    for doc in (E.__doc__, E._exemplar.__doc__):
+        lines = [x.strip() for x in doc.splitlines() if x.strip()]
+        assert not any(a.split()[0] == b.split()[0] and a[:25] == b[:25]
+                       for a, b in zip(lines, lines[1:]))
+    assert "accepting that\n" not in E.__doc__
+    assert "carries neither a\n    NOT" not in E._exemplar.__doc__

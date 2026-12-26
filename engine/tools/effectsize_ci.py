@@ -6,12 +6,12 @@ WHY THIS EXISTS
     90% interval, so that the interval and a two-sided alpha = .05 test agree. A 95%
     interval around a zero-bounded effect size can contain zero while p < .05, which is a
     paper contradicting itself.
-    `95%` -> `90%` leaves bounds computed at 95% under a label claiming 90% — accepting that
+
     Finding the defect is not enough: rewriting only the LABEL `95%` -> `90%` leaves bounds
     computed at 95% under a label claiming 90%, which is worse. And a comment saying
     "recompute at 90%" leaves the author homework for a value the sentence's own F
-    statistic determines completely.
-    prints beside the effect size, the correct interval is a computation, not a judgement.
+    statistic determines completely. Where the manuscript prints the F and its df beside
+    the effect size, the correct interval is a computation, not a judgement.
 
 THE METHOD, AND WHY NOT A CLOSED FORM
     There is no closed form. The interval is Steiger's (2004): invert the noncentral F
@@ -59,6 +59,9 @@ import numfmt
 #              test is the 90% one (Steiger 2004; Lakens, Statistical Inferences ch. 7).
 #   signed   — can take either sign, so nothing is gained by the correspondence and the
 #              conventional 95% interval is correct.
+#
+# BOTH LEVELS ASSUME alpha = .05, two-sided. A paper testing at another alpha takes other
+# levels, so a caller that knows of one must not apply this rule to it.
 BOUNDED_FAMILY = ("eta2", "eta2p", "omega2", "epsilon2", "R2", "f2")
 SIGNED_FAMILY = ("r", "d", "g", "b", "beta", "OR", "RR", "HR", "mean difference")
 
@@ -86,6 +89,11 @@ def available():
 def eta2p_point(f, df1, df2):
     """The effect size the F statistic itself implies: df1*F / (df1*F + df2)."""
     return (f * df1) / (f * df1 + df2)
+
+
+def f_p(f, df1, df2):
+    """The p of an F test, or None when it cannot be computed."""
+    return float(_st.f.sf(f, df1, df2)) if available() and f >= 0 and df1 > 0 and df2 > 0 else None
 
 
 def _ncp_at(f, df1, df2, target):
@@ -151,10 +159,12 @@ def printed_range(s):
     """The interval a printed number actually denotes: `"47.21"` -> (47.205, 47.215).
 
     Returned as a closed pair because both ends are evaluated; the half-open subtlety at
-    the top is far below the precision anything downstream is written to.
+    the top is far below the precision anything downstream is written to. Scientific
+    notation is read at its own last digit: `"5e-3"` -> (.0045, .0055).
     """
     half = 0.5 * (10 ** -numfmt.dec(s))
-    v = float(str(s).strip())
+    d = numfmt.number(s)
+    v = float(str(s).strip()) if d is None else float(d)
     return v - half, v + half
 
 
@@ -196,9 +206,8 @@ def _exemplar(printed, sibling):
     exemplar's, so handing it the sibling unconditionally would raise `[.031, .49]` to
     three decimals and publish `.490`, a digit the author never wrote and nothing computed
     to that precision. The parameter is NOT for that: it exists for a bound printed as a
-    bare `0` or `1`, which carries neither a
-    NOT for: it exists for a bound printed as a bare `0` or `1`, which carries neither a
-    precision nor a leading-dot convention and has to borrow both.
+    bare `0` or `1`, which carries neither a precision nor a leading-dot convention and has
+    to borrow both.
     """
     return sibling if numfmt.dec(printed) == 0 else None
 

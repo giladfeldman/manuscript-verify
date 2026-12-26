@@ -22,6 +22,16 @@ TWO GATES, BECAUSE DECLARING PROVENANCE IS NOT HAVING IT
     requires the quote to be in it, on the line the citation names. A citation whose file
     cannot be read is REPORTED, never skipped: "the tool could not see it" is not
     evidence the value is right.
+
+WHAT THE GATE CHECKS ABOUT THE CHANGE ITSELF, AND WHAT IT CANNOT
+    Checked: every number a correction or an inserted block writes (sign, thousands commas,
+    powers of ten, how often it is written, and the label it stands under) is in the quote,
+    or in a `derivation` that also says what it was computed from; and a word that reverses
+    a direction (increased/decreased, supported/not supported) is in the quote or explained
+    in the `derivation`.
+    NOT checked, because no program can: that the quoted line is the right one for the
+    sentence, that a derivation's arithmetic is right, and that any other changed word, name
+    or unit follows from the source. A pass means "traceable", never "correct".
 """
 import collections
 import os
@@ -30,6 +40,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 # The house rules' vocabulary. A LEAF MODULE: `housestyle` imports nothing from here, so
 # both directions of one rule can share one definition without a cycle. See `house_rules`.
+import docxtext
 import housestyle
 
 # Where a corrected value is allowed to have come from.
@@ -173,6 +184,557 @@ def _rounds_to(source, printed):
         return False
 
 
+# ---------------------------------------------------------------- the numbers of a text
+# `_values` above splits `1,000` into 1 and 0 and reads the dash of `299-308` as a minus.
+# The support check needs the value a reader sees, and the label it stands under.
+Num = collections.namedtuple("Num", "value token start ident")
+
+_SUPERS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+_POWER = re.compile(r"(?<![\w.])(-?(?:\d+(?:\.\d+)?|\.\d+))\s*[×x*·⋅]\s*10"
+                    r"(?:\s*\^\s*\{?([-+]?\d+)\}?|([-+]\d+)|([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))")
+_PLAIN = re.compile(r"(?P<group>\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?)"
+                    r"|(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?")
+_THIN = re.compile(r"(?<=\d)[\u00a0\u2009\u202f](?=\d{3}(?!\d))")
+#: Digits that are part of a statistic's NAME, not a value: η2, R2, χ2, BF10.
+_SYMBOL_DIGITS = re.compile(r"(?:[ηωεχτσ]p?2[pg]?|[rgif]2|(?:eta|omega|chi|epsilon)p?2p?"
+                            r"|bf(?:10|01))$", re.I)
+
+
+def numbers(text, csv=False):
+    """[Num] for every number in `text`, as a reader sees it.
+
+    `1,000` is one number, except inside `F(1,282)` and `[100,200]`. `csv` adds the other
+    reading of a comma, because in a table row it may separate two cells. `S3` and `H2` are
+    labels: they carry `ident` and match only as a whole.
+    """
+    t = _THIN.sub(",", (text or "").translate(MINUS))
+    out, taken = [], []
+    for m in _POWER.finditer(t):
+        exp = m.group(2) or m.group(3) or m.group(4).translate(_SUPERS)
+        d = _num(f"{m.group(1)}e{exp}") if len(exp) < 6 else None
+        if d is not None:
+            out.append(Num(d, m.group(0), m.start(), None))
+            taken.append(m.span())
+    for m in _PLAIN.finditer(t):
+        at = m.start()
+        if any(a <= at < b for a, b in taken):
+            continue
+        before = t[:at]
+        if m.group("group"):
+            whole = Num(_num(m.group(0).replace(",", "")), m.group(0), at, None)
+            pair = re.search(r"\bF\s*\($|\[$", before)
+            cells = csv and not re.search(r"[=<>]\s*$", before) or before.endswith(",") or t[m.end():m.end() + 1] == ","
+            if not pair:
+                out.append(_signed(whole, before))
+            if pair or cells:
+                k = at
+                for piece in m.group(0).split(","):
+                    out.append(_signed(Num(_num(piece), piece, k, None), t[:k]))
+                    k += len(piece) + 1
+            continue
+        word = re.search(r"(?<!\d)[^\W\d_]+$", before)
+        if word and before[-1:].isalpha() and not before[:word.start()][-1:].isdigit():
+            ident = word.group(0) + re.match(r"\w*", t[at:]).group(0)
+            if not _SYMBOL_DIGITS.match(ident):
+                out.append(Num(_num(m.group(0)), ident, at, ident.casefold()))
+            continue
+        d = _num(m.group(0))
+        if d is not None:
+            out.append(_signed(Num(d, m.group(0), at, None), before))
+    return sorted(out, key=lambda n: n.start)
+
+
+def _signed(n, before):
+    """`n` with the minus in front of it, when that dash is a sign and not a range."""
+    if before.endswith("-") and not re.search(r"[\w)\].%]$", before[:-1]) and n.value is not None:
+        return n._replace(value=-n.value, token="-" + n.token)
+    return n
+
+
+#: Words passed over when looking for what a number belongs to, and words that end the look.
+_SMALL = r"(?:of|in|the|a|an|for|to|from|with|on|at|by|per|was|were|is|are|had|only|about)"
+_JOIN = {"and", "or", "vs", "versus", "while", "but", "than", "respectively", "whereas", "ci",
+         "table", "tables", "figure", "figures", "study", "studies", "experiment"}
+#: `Study 2 differs`: the number is the name of the study and belongs to no word after it.
+_NAMED = re.compile(r"\b(table|figure|study|studies|experiment|model|step|item|time|wave|block|"
+                    r"hypothesis|condition|group|sample|appendix|section|equation)\s+$", re.I)
+
+
+#: What a printed name counts: `Table S5`, `Studies 1 and 2`, `Hypothesis 3`, `Stage 2`.
+_NAME = re.compile(r"\b(table|fig(?=\.|ure)|stud(?=y|ies)|experiment|hypothes(?=[ie]s)|stage|"
+                   r"appendi(?=x|c)|section|equation|panel)[a-z]*\.?\s+"
+                   r"(?:S?\d+[a-z]?\s*(?:,|and|or|to|through|&|-)\s*(?:and\s+)?)*[A-Z]?$", re.I)
+#: `Smith (1999)`, `Smith & Jones, 1999`, `(Smith et al., 1999`.
+_CITED = re.compile(r"(?:\bet al\.?|\b[A-Z][\w'’-]*[a-z][\w'’-]*),?\s*\(?$")
+
+
+def _name_kind(text, n):
+    """`table`, `stud`, `year` ... when `n` only NAMES something; None when it is a value.
+
+    A name is not a finding: a new sentence that points at Table S5, or cites Smith (1999),
+    has nothing to quote for it. It is held to the quote or the `derivation` only where it
+    takes the place of another name of its kind.
+    """
+    t = _THIN.sub(",", (text or "").translate(MINUS))
+    m = _NAME.search(t[:n.start])
+    if m:
+        return m.group(1).lower()
+    if (n.ident is None and re.fullmatch(r"(?:1[5-9]|20)\d\d", n.token)
+            and _CITED.search(t[:n.start]) and re.match(r"[a-z]?\s*[);,\]]", t[n.start + 4:])):
+        return "year"
+    return None
+
+
+def _labels(text, n):
+    """What the number `n` stands for in `text`, as comparable keys.
+
+    `=p` for `p = .04`, `(F:1` for a second degree of freedom, `[0` for a lower bound, and
+    the nearest words (`<women` for `40 women`, `>mean` for `mean was 3.2`).
+    """
+    t = _THIN.sub(",", (text or "").translate(MINUS))
+    before = t[:n.start]
+    if before.endswith("-") and n.token.startswith("-"):
+        before = before[:-1]
+    m = re.search(r"([^\s=<>≤≥()\[\],;]+)\s*(?:\([^()]*\))?\s*[=<>≤≥≈~]+\s*$", before)
+    if m:
+        # `FDR-adjusted p: Yates = .161, Fisher = .140`: both are values of p.
+        head = re.search(r"(\w+)\s*:\s*[^\W\d]\w*\s*=[^:]*$", re.split(r"[;\n]", before)[-1])
+        return {"=" + m.group(1)} | ({"=" + head.group(1)} if head else set())
+    m = re.search(r"([^\s()\[\]]+)\s*\(\s*([-\d.,\s]*)$", before)
+    if m:
+        return {f"({m.group(1)}:{m.group(2).count(',')}"}
+    m = re.search(r"\[\s*([-\d.\s]*[,;])?\s*$", before)
+    if m:
+        return {"[1" if m.group(1) else "[0"}
+    m = _NAMED.search(before)
+    if m:
+        return {">" + m.group(1).lower()}
+    out = set()
+    after = t[n.start + len(n.token.lstrip("-")):]
+    m = re.match(rf"\s*%?\s+(?:{_SMALL}\s+)*([^\W\d_]{{3,}})(?!\s*[=<>(]?\s*[-.]?\d)", after, re.I)
+    if m and m.group(1).lower() not in _JOIN:
+        out.add("<" + m.group(1).lower())
+    m = re.search(rf"([^\W\d_]{{2,}})\s+(?:{_SMALL}\s+)*$", before, re.I)
+    if m and m.group(1).lower() not in _JOIN and not re.fullmatch(_SMALL, m.group(1), re.I):
+        out.add(">" + m.group(1).lower())
+    return out
+
+
+_WORD_VALUES = {w: Decimal(i) for i, w in enumerate(
+    "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+    "sixteen seventeen eighteen nineteen twenty".split(), 2)}
+_WORD_VALUES.update({w: Decimal(10 * i) for i, w in enumerate(
+    "thirty forty fifty sixty seventy eighty ninety".split(), 3)})
+_WORDS = re.compile(r"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+                    r"(?:[-\s](one|two|three|four|five|six|seven|eight|nine))?\b|\b("
+                    + "|".join(_WORD_VALUES) + r")\b", re.I)
+
+
+def _written_out(text):
+    """[Num] for numbers written as words from two up (`one` is mostly a pronoun)."""
+    out = []
+    for m in _WORDS.finditer(text or ""):
+        if m.group(1):
+            v = _WORD_VALUES[m.group(1).lower()]
+            unit = (m.group(2) or "").lower()
+            v += Decimal(1) if unit == "one" else _WORD_VALUES.get(unit, Decimal(0))
+        else:
+            v = _WORD_VALUES[m.group(3).lower()]
+        out.append(Num(v, m.group(0), m.start(), None))
+    return out
+
+
+def _supports(have, want):
+    """Can the source number `have` be printed as `want`?"""
+    if want.ident:
+        return have.ident == want.ident
+    if have.ident or have.value is None or want.value is None:
+        return False
+    # 0.94 "rounded" to 1 says nothing any more: a fraction needs a decimal.
+    if (abs(have.value) < 1 and have.value != want.value
+            and want.value == want.value.to_integral_value()):
+        return False
+    return _rounds_to(have.value, want.value)
+
+
+#: Words that say a value was computed or read off, so a `derivation` holding one names an
+#: operation even when it repeats no other number.
+_METHOD = re.compile(
+    r"\b(?:re-?)?(?:comput|calculat|deriv|sum|total|count|averag|differen|round|convert|"
+    r"subtract|add(?:s|ed|ing)\b|divid|multipl|invert|transform|key(?:ed|ing)\b|column|printed|"
+    r"caption|order|percent|minus|plus|times|moved|digits)", re.I)
+
+
+def _names_inputs(derivation, outputs):
+    """Does a derivation say what its values were computed FROM?
+
+    "the value is .99" names the result and nothing else. There must be another number, or
+    a word for the operation. Whether the arithmetic is right is not checked here.
+    """
+    if _METHOD.search(derivation) or _written_out(derivation):
+        return True
+    return any(n.value not in outputs for n in numbers(derivation))
+
+
+def unsupported(e, extra=()):
+    """[(printed value, why)] for every number the edit writes without support.
+
+    `extra` is further source text, the lines a `derivation` cites by FILE:LINE, which
+    `unquoted` opens. The numbers of a block insert are held to the same rule; how often a
+    value is written is counted only for a replacement, because a paragraph may mention its
+    sample size twice.
+    """
+    block = inserted_text(e.get("block"))
+    pairs = ([("", t) for t in block] if e.get("block") is not None
+             else [(e.get("find") or "", e.get("replace") or "")])
+    quote = e.get("source_quote") or ""
+    csv = str(split_ref(e.get("source_ref") or "")[0]).lower().endswith((".csv", ".tsv"))
+    texts = [quote, *extra]
+    have = [(n, _labels(t, n)) for t in texts for n in numbers(t, csv)]
+    worded = [n for t in texts for n in _written_out(t)]
+    derivation = e.get("derivation") or ""
+    named = numbers(derivation) + _written_out(derivation)
+    out = []
+    for find, text in pairs:
+        had = numbers(find)
+        by_label = collections.defaultdict(list)
+        for n in had:
+            for k in _labels(find, n):
+                by_label[k].append(n)
+        same = lambda a, b: a.value == b.value and a.ident == b.ident       # noqa: E731
+        news = numbers(text)
+        names = [(_name_kind(text, n), n) for n in news]
+        lost_names = {k for k, x in ((_name_kind(find, x), x) for x in had)
+                      if k and not any(k == q and same(x, y) for q, y in names)}
+        for i, n in enumerate(news):
+            if names[i][0] and names[i][0] not in lost_names:
+                continue
+            labels = _labels(text, n)
+            copies = [x for x in news if same(x, n)]
+            kept = sum(same(x, n) for x in had)
+            # MOVED: the value was there, and its label stood beside another value.
+            moved = [k for k in labels if kept and by_label.get(k)
+                     and not any(same(x, n) for x in by_label[k])]
+            if kept >= len(copies) and not moved:
+                continue
+            if any(_supports(d, n) and (d.value == n.value) for d in named):
+                continue
+            sources = [(h, ks) for h, ks in have if _supports(h, n)]
+            if moved:
+                if any(ks & set(moved) for _h, ks in sources):
+                    continue
+                out.append((n.token, "stood under another label in the text it replaces, and "
+                                     "the quote does not show it under this one"))
+                continue
+            if not sources:
+                if any(w.value == n.value for w in worded):
+                    continue
+                if kept or any(_supports(x, n) for x in had if x.value == n.value):
+                    out.append((n.token, "is written more often than the text it replaces or "
+                                         "the quote has it"))
+                else:
+                    out.append((n.token, "is neither in the text it replaces, nor in the "
+                                         "source it quotes"))
+                continue
+            named_as = {k for k in labels if k[0] in "=("}
+            shown = [ks for _h, ks in have if ks & named_as]
+            if named_as and shown and all(
+                    {k for k in ks if k[0] in "=("} and not ks & named_as for _h, ks in sources):
+                out.append((n.token, f"is in the quote, but there it is the value of another "
+                                     f"statistic, not of {sorted(named_as)[0][1:]!r}"))
+                continue
+            if not block and len(copies) - kept > len(sources):
+                rank = sum(same(x, n) for x in news[:i + 1])
+                # The value it takes the place of was itself written that often.
+                if any(sum(same(x, o) for x in had) - sum(same(x, o) for x in news)
+                       >= len(copies) - kept for o in had):
+                    continue
+                if rank > kept + len(sources):
+                    out.append((n.token, "is written more often than the text it replaces or "
+                                         "the quote has it"))
+        if block:
+            continue
+        # A NUMBER IN WORDS that CHANGED (`two studies` -> `three studies`). One that is only
+        # added ("the two conditions") is left alone: that is how language edits read.
+        old, new = _written_out(find), _written_out(text)
+        lost = [w for w in old if w.value not in {x.value for x in new + news}]
+        for w in new:
+            if lost and w.value not in {x.value for x in old + had + named + worded} and not any(
+                    _supports(h, w) for h, _ks in have):
+                out.append((w.token, "is neither in the text it replaces, nor in the source it "
+                                     "quotes"))
+    seen, uniq = set(), []
+    for row in out:
+        if row not in seen:
+            seen.add(row)
+            uniq.append(row)
+    return uniq
+
+
+# ---------------------------------------------------------------- words that turn a claim round
+# Each family has two sides. `not` in front of a word is a state of its own ("did not
+# increase" is not "decreased"), except where the negation IS the other side.
+_FAMILIES = [(name, re.compile(rf"(?:{a})$", re.I), re.compile(rf"(?:{b})$", re.I), opp)
+             for name, a, b, opp in (
+    ("amount", r"increas\w*|rise[sn]?|rose|rising|gr[eo]w\w*|higher|highest|greater|greatest|"
+               r"larger|largest|bigger|more|most|stronger|strongest|exceed\w*",
+     r"decreas\w*|declin\w*|reduc\w*|fell|falls?|fallen|falling|drop\w*|lower\w*|lowest|"
+     r"smaller|smallest|fewer|fewest|less|least|weaker|weakest|diminish\w*", False),
+    ("sign", r"positive\w*", r"negative\w*", False),
+    ("support", r"support(?:s|ed|ing|ive)?|confirm\w*|corroborat\w*|consistent",
+     r"contradict\w*|disconfirm\w*|refut\w*|unsupported|inconsistent", False),
+    ("significance", r"significan(?:t|ce|tly)", r"non-?significan\w*|insignifican\w*", True),
+    ("success", r"success\w*|succeed\w*", r"unsuccess\w*|fail\w*", True),
+    ("quality", r"better|best|improv\w*", r"worse|worst|worsen\w*|deteriorat\w*", False),
+    ("speed", r"faster|quicker|fastest", r"slower|slowest", False),
+    ("length", r"longer|longest", r"shorter|shortest", False),
+    ("age", r"older|oldest", r"younger|youngest", False),
+    ("time", r"before|earlier|prior|preced\w*", r"after|later|subsequent\w*|follow\w*", False),
+    ("position", r"above", r"below", False),
+    ("agreement", r"agree(?:s|d|ment)?", r"disagree\w*", True),
+    ("acceptance", r"accept\w*", r"reject\w*", False),
+    ("presence", r"present|presence", r"absent|absence", True),
+    ("truth", r"true|correct|correctly|accurate", r"false|incorrect\w*|wrong\w*|inaccurate", True),
+    ("company", r"with", r"without", True),
+    ("inclusion", r"includ\w*", r"exclud\w*", False),
+    ("share", r"majority", r"minority", False),
+    ("frequency", r"always|often|frequent\w*", r"never|rarely|seldom|infrequent\w*", False),
+    ("likelihood", r"likely", r"unlikely", True),
+    ("limit", r"maximum|maximal", r"minimum|minimal", False),
+    ("design", r"within-\w+", r"between-\w+", False),
+)]
+_WORD = re.compile(r"[^\W\d_]+(?:[-'’][^\W\d_]+)*")
+_NOT = re.compile(r"(?:not|no|never|neither|nor|cannot|without|none|hardly|\w+n['’]t)$", re.I)
+_PASS = re.compile(rf"{_SMALL}$|(?:be|been|being|have|has|did|do|does|any|their|our|its|this|"
+                   r"that|and|or|both)$", re.I)
+
+State = collections.namedtuple("State", "family side negated word about")
+
+
+def _is_not(words, i, text):
+    """Is word `i` a negation? `failed to` counts, `not only` does not."""
+    w = words[i].group(0)
+    nxt = words[i + 1].group(0).lower() if i + 1 < len(words) else ""
+    if _NOT.match(w):
+        return not (w.lower() == "not" and nxt == "only")
+    return bool(re.match(r"fail(?:s|ed|ure|ing)?$", w, re.I)) and nxt == "to"
+
+
+def _claims(text):
+    """([State], {(stem, negated?): how often}, number of free negations) of a text."""
+    text = text or ""
+    words = list(_WORD.finditer(text))
+    nots = [i for i in range(len(words)) if _is_not(words, i, text)]
+    states, used = [], set()
+
+    def near(i, j):
+        return not re.search(r"[.,;:()]", text[words[i].end():words[j].start()])
+
+    def about(i):
+        for j in range(i + 1, min(i + 6, len(words))):
+            if not near(i, j) or words[j].group(0).lower() in ("and", "or", "but", "than"):
+                return None
+            if not _PASS.match(words[j].group(0)):
+                return words[j].group(0).lower()
+        return None
+
+    for i, m in enumerate(words):
+        for name, a, b, opposite in _FAMILIES:
+            side = "+" if a.match(m.group(0)) else "-" if b.match(m.group(0)) else None
+            if side is None:
+                continue
+            k = next((k for k in nots if k < i <= k + 3 and near(k, i)), None)
+            negated = k is not None
+            if negated:
+                used.add(k)
+                if opposite:
+                    side, negated = ("-" if side == "+" else "+"), False
+            states.append(State(name, side, negated, m.group(0), about(i)))
+    free = [k for k in nots if k not in used and words[k].group(0).lower() != "nor"]
+    governed = set()
+    for k in free:
+        for j in range(k + 1, min(k + 5, len(words))):
+            w = words[j].group(0)
+            if j not in nots and not _PASS.match(w) and w.lower() != "to":
+                governed.add(j)
+                break
+    stems = collections.Counter((_stem(m.group(0)), i in governed) for i, m in enumerate(words)
+                                if i not in nots and not _PASS.match(m.group(0)))
+    for op in re.finditer(r"([<≤])|([>≥])", text):
+        if re.match(r"\s*[-−]?\.?\d", text[op.end():]):
+            states.append(State("comparison", "-" if op.group(1) else "+", False, op.group(0), None))
+    return states, stems, len(free)
+
+
+def _stem(w):
+    w = w.lower()
+    return "find" if w == "found" else w[:5]
+
+
+#: `did not find support for X` and `did not find X` make one claim, and so do `absence of X`
+#: and `no X`.
+_PLAINER = [(re.compile(r"\b(?:find|found|observe|see|detect)\b(?:\s+any)?"
+                        r"(?:\s+(?:support|evidence|indications?)\s+(?:for|of|that))?", re.I), "find"),
+            (re.compile(r"\b(?:the\s+)?(?:absence|lack)\s+of\b", re.I), "no")]
+
+
+def _plainer(text):
+    for pat, word in _PLAINER:
+        text = pat.sub(word, text or "")
+    return text
+
+
+def _sentences(text):
+    return [x for x in re.split(r"(?<=[.!?])\s+(?=[A-Z“\"])", text or "") if x.strip()]
+
+
+def _same_sentence(find, replace, row):
+    """Does the turned word stand in a sentence that is still recognisably the old one?
+
+    A sentence written anew says something else, so its words are not the old ones turned.
+    Recognisable: half of the old sentence's words are kept, or most of the new one's are old.
+    """
+    def words(t):
+        return {_stem(w.group(0)) for w in _WORD.finditer(t) if not _PASS.match(w.group(0))
+                and w.group(0).lower() not in ("we", "i", "it", "they", "here", "there")
+                and not _NOT.match(w.group(0))
+                and not any(a.match(w.group(0)) or b.match(w.group(0)) for _n, a, b, _o in _FAMILIES)}
+
+    def holds(t):
+        states, stems, _n = _claims(t)
+        if isinstance(row, State):
+            return any(x.family == row.family for x in states)
+        return any(st == row[0] for st, _neg in stems)
+
+    for new in filter(holds, _sentences(replace)):
+        for old in filter(holds, _sentences(find)):
+            a, b = words(old), words(new)
+            if not a or not b or len(a & b) >= .5 * len(a) or len(a & b) >= .7 * len(b):
+                return True
+    return False
+
+
+def direction_changes(find, replace):
+    """`_turned`, without what is only said differently and what stands in a new sentence."""
+    plain = _plainer(find), _plainer(replace)
+    turned = _turned(*plain)
+    if not turned:
+        return []
+    texts, rows = ((find, replace), _turned(find, replace))
+    if not rows:
+        texts, rows = plain, turned
+    return [(text, s) for text, s in rows if _same_sentence(*texts, s)]
+
+
+def _turned(find, replace):
+    """[(what the text now says, State, or (stem, negated))] for each claim the replacement turns round.
+
+    A direction word that is merely added or removed is a wording change and passes; one that
+    takes the place of its opposite is not. A negation counts when the word it governs stands
+    in both texts, so `was measured` -> `was not measured` is caught and a rewritten sentence
+    that happens to use `not` is left alone.
+
+    NOT SEEN, and said so in the docs: a claim turned inside a sentence written anew, names exchanged around an unchanged word ("A scored
+    higher than B" -> "B scored higher than A"), opposites outside the list, and a `not`
+    moved from one clause to another.
+    """
+    a, sa, na = _claims(find)
+    b, sb, nb = _claims(replace)
+    out = []
+    key = lambda s: (s.side, s.negated)                                      # noqa: E731
+    for name in dict.fromkeys(s.family for s in b):
+        old, new = [s for s in a if s.family == name], [s for s in b if s.family == name]
+        lost = collections.Counter(map(key, old)) - collections.Counter(map(key, new))
+        gained = collections.Counter(map(key, new)) - collections.Counter(map(key, old))
+        if lost and gained:
+            out += [s for s in new if key(s) in gained][:1]
+            continue
+        # `higher in A and lower in B` -> `lower in A and higher in B`: same words, turned.
+        for s in new:
+            was = {key(x) for x in old if x.about and x.about == s.about}
+            if was and key(s) not in was:
+                out.append(s)
+                break
+    rows = [(("not " if s.negated else "") + s.word, s) for s in out]
+    if na != nb and (replace or "").strip():
+        # `not likely` -> `unlikely` moves the negation into the word.
+        prefixed = {re.sub(r"^(?:un|in|im|ir|dis|non-?)", "", w.group(0).lower())[:5]
+                    for t in (find, replace) for w in _WORD.finditer(t or "")
+                    if re.match(r"(?:un|in|im|ir|dis|non-?)\w{3}", w.group(0), re.I)}
+        for (st, neg), count in sb.items():
+            if (sa[st, not neg] > sb[st, not neg] and count > sa[st, neg] and st not in prefixed):
+                word = next(w.group(0) for w in _WORD.finditer(replace) if _stem(w.group(0)) == st)
+                rows.append((f"not … {word}" if neg else word, (st, neg)))
+                break
+    return rows
+
+
+def _direction_problems(eid, e):
+    """A reversed claim must be shown by the quote, or explained in the `derivation`."""
+    out = []
+    # The quote is often the very sentence being corrected; it cannot vouch for its opposite.
+    find = e.get("find") or ""
+    quote = (e.get("source_quote") or "").replace(find, " ") if find else e.get("source_quote")
+    shown, stems, _n = _claims(quote)
+    derivation = e.get("derivation") or ""
+    said, _s, nots = _claims(derivation)
+    explained = len(_WORD.findall(derivation)) + len(numbers(derivation)) >= 4
+    for text, s in direction_changes(find, e["replace"]):
+        if isinstance(s, State):
+            same = lambda x: (x.family, x.side, x.negated) == (s.family, s.side, s.negated)  # noqa: E731,B023
+            rivals = [x for x in shown if x.family == s.family and not same(x)]
+            if any(same(x) and (not rivals or s.about is None or x.about == s.about)
+                   for x in shown):
+                continue
+            if explained and any(same(x) for x in said):
+                continue
+        else:
+            stem, negated = s
+            if stems[stem, negated] and (negated or not stems[stem, True]):
+                continue
+            if explained and (stem in derivation.lower() or _s[stem, False] or _s[stem, True]) and (nots > 0) == negated:
+                continue
+        out.append(
+            f"{eid}: turns the claim round (the replacement now says {text!r}) and neither the "
+            f"quote ({(e.get('source_quote') or '')[:70]!r}) nor the `derivation` says so. Quote "
+            f"the line that shows the new direction, or explain it in `derivation` in the same "
+            f"words (\"{text}: M = 3.1 before and 2.4 after, Table 2\").")
+    return out
+
+
+# ---------------------------------------------------------------- places a derivation cites
+_LOCATOR = re.compile(r"([^\s:;,()\"'][^:;,()\"'\n]*?\.[A-Za-z][A-Za-z0-9]{0,4}):\s*"
+                      r"(?:(?:p|paras?|paragraphs?|lines?)\s*)?(\d+)(?:\s*[-–]\s*(\d+))?(?!\w)")
+#: A wider range is a whole file, and "it is somewhere in the file" is not a source.
+MAX_CITED_LINES = 300
+
+
+def cited_places(derivation):
+    """[(file, first, last)] for every FILE:LINE or FILE:LINE-LINE a derivation names."""
+    out = []
+    for m in _LOCATOR.finditer(derivation or ""):
+        lo, hi = int(m.group(2)), int(m.group(3) or m.group(2))
+        out.append((m.group(1).strip(), lo, hi))
+    return out
+
+
+#: The fields that must be text. YAML turns an unquoted `replace: .22` into a number, and
+#: the zero, the decimals and the sign the author should see are then no longer known.
+TEXT_FIELDS = ("find", "replace", "layer", "source", "source_ref", "source_quote",
+               "derivation", "alternatives", "choice", "option")
+
+
+def type_problems(e):
+    """Refusals for an edit whose fields are not of the type every check below assumes."""
+    if not isinstance(e, dict):
+        return [f"<no id>: an edit is {type(e).__name__}, not a mapping with an `id`, a `find` "
+                f"and so on."]
+    eid = e.get("id", "<no id>")
+    return [f"{eid}: `{k}` is {e[k]!r} ({type(e[k]).__name__}), not text. Put it in quotes in "
+            f"the YAML file, so that it is written exactly as given."
+            for k in TEXT_FIELDS if e.get(k) is not None and not isinstance(e[k], str)]
+
+
 def carry(edit, row):
     """Copy a finding's provenance onto the edit that ships it. Returns the edit."""
     for k in CARRIED:
@@ -203,10 +765,10 @@ def split_ref(source_ref):
 
 #: A confidence interval, not a citation bracket or a table reference: two NUMBERS separated
 #: by a comma inside brackets. `[1]` and `[Table 3]` are neither.
-CI_PAIR = re.compile(r"\[\s*(-?(?:\d+)?\.?\d+)\s*,\s*(-?(?:\d+)?\.?\d+)\s*\]")
+CI_PAIR = re.compile(r"\[\s*([-−–]?(?:\d+)?\.?\d+)\s*,\s*([-−–]?(?:\d+)?\.?\d+)\s*\]")
 
 #: `p < .001` is APA 7's single conventional inequality. Every other p is reported exactly.
-P_INEQUALITY = re.compile(r"(?<![A-Za-z])p\s*([<>])\s*(0?\.\d+)")
+P_INEQUALITY = re.compile(r"(?<![A-Za-z])p\s*(<=|>=|[<>≤≥])\s*(0?\.\d+)")
 
 # A statistic bounded by 1 in absolute value cannot carry a leading zero (APA 7 §6.36).
 # The pattern matches the CORRECT form as well as the defective one, so `notation.py` can
@@ -219,12 +781,13 @@ P_INEQUALITY = re.compile(r"(?<![A-Za-z])p\s*([<>])\s*(0?\.\d+)")
 #
 # THE DEGREES OF FREEDOM SIT BETWEEN THE SYMBOL AND THE OPERATOR (`r(215) = 0.21` is the
 # ordinary APA form). The bracket is non-capturing, so the three groups are unchanged.
+# A SIGN MAY STAND BEFORE THE VALUE; it stays outside the third group, the value's own digits.
 BOUNDED_BY_ONE = re.compile(
     r"\b(p|r|R2|alpha|α|η2p?|η2|ω2|φ|phi|Cramer's V|V)\s*(?:\([^)]{1,12}\))?"
-    r"\s*([<>=]{1,2})\s*(0?\.\d+)")
+    r"\s*([<>=≤≥]{1,2})\s*(?:[-−–]\s*)?(0?\.\d+)")
 
 #: The same rule inside an interval, where the statistic's name is not beside the number.
-CI_LEADING_ZERO = re.compile(r"^-?0\.\d+$")
+CI_LEADING_ZERO = re.compile(r"^[-−–]?0\.\d+$")
 
 
 def _dp(tok):
@@ -510,6 +1073,37 @@ def close_broken_choices(edits):
     return broken
 
 
+def _number_problems(eid, e, extra=(), final=False):
+    """The refusal for numbers without support, as a list of at most one sentence.
+
+    THE DERIVATION MUST NAME EVERY VALUE IT COVERS: free text explaining one number cannot
+    license the rest. And it must say what the value was computed from.
+
+    A derivation may also cite places (`results.txt:40-62`). Those need the files, so the
+    verdict is left to `unquoted`, which opens them and calls this with `final`.
+    """
+    miss = unsupported(e, extra)
+    derivation = e.get("derivation") or ""
+    if not final and cited_places(derivation):
+        return []
+    if miss:
+        return [f"{eid}: writes " + "; ".join(f"{t!r}, which {why}" for t, why in miss[:12])
+                + (f"; and {len(miss) - 12} more" if len(miss) > 12 else "")
+                + f". The quote is {(e.get('source_quote') or '')[:70]!r}; none of this is shown "
+                  f"there, nor named in its `derivation`. Quote the line that holds the value, or say in "
+                  f"`derivation` how THAT value was computed and from what (FILE:LINE works)."]
+    bare = dict(e, derivation=None)
+    # A table number, a year or an id (`V3`) is not computed from anything: naming it is enough.
+    names = {(n.token, n.value) for n in numbers(e.get("replace") or "")
+             if n.ident or _name_kind(e.get("replace"), n)}
+    leaning = {n.value for t, _why in unsupported(bare, extra) for n in numbers(t) + _written_out(t)
+               if (n.token, n.value) not in names}
+    if leaning and not _names_inputs(derivation, leaning):
+        return [f"{eid}: its `derivation` ({derivation[:70]!r}) repeats the value and does not "
+                f"say what it was computed from. Name the inputs, or the place that prints it."]
+    return []
+
+
 def problems(edits):
     """Structural refusals, one human-readable line each. Empty means nothing is missing.
 
@@ -518,6 +1112,10 @@ def problems(edits):
     """
     out = []
     for e in edits:
+        wrong_type = type_problems(e)
+        if wrong_type:
+            out += wrong_type
+            continue
         eid = e.get("id", "<no id>")
         out += _choice_problems(eid, e)
         # A FORMATTING-VIEW MARK MAY NEVER REACH THE MANUSCRIPT. The formatting view renders
@@ -600,6 +1198,8 @@ def problems(edits):
                                f"author can follow it to one place rather than search a "
                                f"whole file.")
             out += _layer_and_source_agree(eid, e)
+            if spec is not None and not _blank(e.get("source_quote")):
+                out += _number_problems(eid, e)
             continue
         # `is not None`, NOT truthiness. `replace: ""` is a proposed DELETION — a change
         # to the author's manuscript like any other, and therefore sourced like any other.
@@ -608,6 +1208,11 @@ def problems(edits):
         if e.get("replace") is None:
             # A COMMENT IS CHECKED TOO.
             out += _layer_and_source_agree(eid, e)
+            # A FORMAT-ONLY EDIT OWES A REASON, NOT A SOURCE. It writes no value and no word,
+            # so there is no file that could "say" it; what the author needs is why.
+            if e.get("format") and _blank(e.get("what")) and _blank(e.get("why")):
+                out.append(f"{eid}: changes formatting and gives no reason in `what` or `why`. "
+                           f"The author has to be able to judge it.")
             continue
         # BOTH A REPLACEMENT AND A RESTYLE IN ONE EDIT IS REFUSED, BECAUSE THE COMPOSITOR
         # PERFORMS ONLY THE FIRST: `format` would be silently dropped while the accept
@@ -660,33 +1265,11 @@ def problems(edits):
         # writes `significant` back into the sentence is refused here.
         for bad in house_rules(e["replace"], e.get("find")):
             out.append(f"{eid}: {bad}")
-        # DOES THE CORRECTION FOLLOW FROM THE THING IT QUOTES? `unquoted` confirms the
-        # quote is really in the cited file and stops there, so an edit could cite a
-        # genuine line and write a number that line does not support — the citation is
-        # real, the correction is not, and every gate passes. Every value the replacement
-        # INTRODUCES must therefore either appear in the quote (at the precision the
-        # correction prints it, because the source is rounded before it is published) or
-        # the edit must say in one sentence how it was DERIVED. Computing a value is a
-        # legitimate provenance; leaving it unexplained is not.
-        if not _blank(e.get("source_quote")):
-            have = [d for d, _ in _values(e["source_quote"])]
-            had = {d for d, _ in _values(e.get("find") or "")}
-            unsupported = [tok for d, tok in _values(e["replace"])
-                           if d not in had and not any(_rounds_to(h, d) for h in have)]
-            # THE `derivation` COVERS THE WHOLE REPLACEMENT OR IT COVERS NOTHING, so every
-            # unsupported token is collected, AND THE DERIVATION MUST NAME EVERY VALUE IT
-            # COVERS: free text explaining one number cannot license the rest of the
-            # string.
-            derivation = e.get("derivation") or ""
-            unnamed = [t for t in unsupported
-                       if not _found(t, derivation.translate(MINUS))]
-            if unnamed:
-                out.append(
-                    f"{eid}: writes {', '.join(repr(t) for t in unnamed)}, which is "
-                    f"neither in the text it replaces, nor in the source it quotes "
-                    f"({e['source_quote'][:70]!r}), nor named in its `derivation`. A "
-                    f"correction whose value cannot be found in its own evidence must say "
-                    f"how it was computed, and say it about THAT value.")
+        # DOES THE CORRECTION FOLLOW FROM THE THING IT QUOTES? `unquoted` confirms the quote is
+        # really in the cited file and stops there; without this an edit could cite a genuine
+        # line and write a number, or a direction, that the line does not hold.
+        out += _number_problems(eid, e)
+        out += _direction_problems(eid, e)
     return out
 
 
@@ -771,6 +1354,8 @@ def unquoted(edits, root, paras=None):
     """
     out = []
     for e in edits:
+        if type_problems(e):
+            continue
         # A BLOCK EDIT IS CHECKED HERE TOO. It has no `replace`, so the original condition
         # skipped it — and the quote-is-really-in-the-file half is the one that means
         # something: a merged table or a fetched reference entry is content this tool is
@@ -781,6 +1366,16 @@ def unquoted(edits, root, paras=None):
             continue          # `problems()` owns those; do not report one fault twice
         ref, loc = split_ref(e["source_ref"])
         eid, quote = e.get("id", "<no id>"), e["source_quote"]
+        # THE PLACES A DERIVATION CITES ARE OPENED TOO, and their lines count as source text.
+        places = cited_places(e.get("derivation"))
+        if places:
+            extra, bad = [], []
+            for name, lo, hi in places:
+                got, why = _cited_lines(name, lo, hi, root, paras)
+                extra += got
+                bad += [f"{eid}: its `derivation` cites {name}:{lo}, and {why}"] if why else []
+            unmet = _number_problems(eid, e, extra, final=True)
+            out += unmet + (bad if unmet else [])
         # THE DOCUMENT IS RESOLVED AS THE DOCUMENT, NEVER AS A PATH UNDER `root`. Falling
         # through to the file branch would let a manuscript-sourced quote be "confirmed"
         # by any file that happened to share the name, and — worse — a value could source
@@ -790,26 +1385,9 @@ def unquoted(edits, root, paras=None):
             if bad:
                 out.append(bad)
             continue
-        # THE ROOT IS A BOUNDARY. `--source-root` is the scope every citation is resolved
-        # against, so an absolute path or a `..` must not walk out of it: resolve, then
-        # require the result to be inside.
-        path = os.path.abspath(ref if os.path.isabs(ref) else os.path.join(root, ref))
-        base = os.path.abspath(root)
-        if os.path.commonpath([base, path]) != base:
-            out.append(f"{eid}: cites {ref!r}, which resolves outside the source root "
-                       f"{root!r}. A citation the package does not contain is one nobody "
-                       f"reviewing the package can follow.")
-            continue
-        if not os.path.isfile(path):
-            out.append(f"{eid}: cites {ref!r}, which does not exist under {root!r}. "
-                       f"An unfollowable citation is not provenance.")
-            continue
-        lines = _read(path)
-        if lines is None:
-            out.append(f"{eid}: could not read {ref!r} as text, so its quote was NOT "
-                       f"checked. Cite the extracted text this pipeline keeps beside the "
-                       f"source, not the binary — an unreadable citation must never pass "
-                       f"as a verified one.")
+        lines, why = _open_cited(ref, root)
+        if why:
+            out.append(f"{eid}: {why}")
             continue
         if loc.strip().isdigit():
             n = int(loc)
@@ -822,34 +1400,83 @@ def unquoted(edits, root, paras=None):
         # A NON-NUMERIC LOCATOR IS STILL A LOCATOR. `file.csv:NAME` names a row, so when the
         # locator occurs in the file the quote must be on a line that carries it, or a
         # citation to the WRONG ROW would verify against the right one.
-        marked = [ln for ln in lines if loc.strip() and loc.strip() in ln]
-        if marked and not any(_found(quote, ln) for ln in marked):
-            out.append(f"{eid}: {quote!r} is not in any line of {ref!r} carrying "
-                       f"{loc.strip()!r} — the location the citation names. It occurs "
-                       f"elsewhere in the file, which is not what the citation says.")
+        place = re.compile(r"(?<!\w)" + re.escape(loc.strip()) + r"(?!\w)")
+        marked = [ln for ln in lines if place.search(ln)]
+        if not marked:
+            out.append(f"{eid}: cites {ref!r} at {loc.strip()!r}, and no line of the file holds "
+                       f"that. Name the line number, or a row label that is in the file.")
             continue
-        if not any(_found(quote, ln) for ln in lines):
-            out.append(f"{eid}: {quote!r} is not in {ref!r}. The correction claims a "
-                       f"source that does not say it.")
+        if not any(_found(quote, ln) for ln in marked):
+            out.append(f"{eid}: {quote!r} is not in any line of {ref!r} carrying "
+                       f"{loc.strip()!r} — the location the citation names.")
     return out
 
 
-def _found(quote, line):
-    """Is `quote` in `line` as its own token, when the quote is a bare number?
+def _open_cited(ref, root):
+    """(lines, None) of a cited file, or (None, why it cannot count as a source).
 
-    A NUMBER IS A SUBSTRING OF A LONGER NUMBER: `"0.94"` occurs inside `"0.9412"`. Only
-    bare numeric quotes need the boundary; a quoted sentence or CSV row is unambiguous,
-    and demanding boundaries there would refuse a legitimate mid-field quote.
+    THE ROOT IS A BOUNDARY. `--source-root` is the scope every citation is resolved against,
+    so neither an absolute path, nor `..`, nor a link inside the folder may lead out of it:
+    both sides are resolved to real paths first.
     """
-    q = quote.strip()
-    if not NUMBER.fullmatch(q):
-        return quote in line
-    for m in re.finditer(re.escape(q), line):
-        before = line[m.start() - 1] if m.start() else " "
-        after = line[m.end()] if m.end() < len(line) else " "
-        if not (before.isdigit() or before == "." or after.isdigit() or after == "."):
-            return True
-    return False
+    base = os.path.realpath(root)
+    path = os.path.realpath(ref if os.path.isabs(ref) else os.path.join(base, ref))
+    try:
+        inside = os.path.commonpath([os.path.normcase(base), os.path.normcase(path)]
+                                    ) == os.path.normcase(base)
+    except ValueError:                                  # another drive
+        inside = False
+    if not inside:
+        return None, (f"cites {ref!r}, which resolves outside the source root {root!r}. A "
+                      f"citation the package does not contain is one nobody reviewing the "
+                      f"package can follow.")
+    if not os.path.isfile(path):
+        return None, (f"cites {ref!r}, which does not exist under {root!r}. An unfollowable "
+                      f"citation is not provenance.")
+    lines = _read(path)
+    if lines is None:
+        return None, (f"could not read {ref!r} as text, so its quote was NOT checked. Cite the "
+                      f"extracted text this pipeline keeps beside the source, not the binary — "
+                      f"an unreadable citation must never pass as a verified one.")
+    return lines, None
+
+
+def _cited_lines(name, lo, hi, root, paras):
+    """(lines, why not) for one place a derivation cites."""
+    if hi < lo or hi - lo >= MAX_CITED_LINES:
+        return [], f"the range {lo}-{hi} is not 1 to {MAX_CITED_LINES} lines."
+    if name.lower().endswith(".docx"):
+        # A second document of the package is read itself; otherwise it is the one being edited.
+        words = name.split(" ")
+        for k in range(len(words)):
+            f = os.path.join(root, " ".join(words[k:]))
+            if os.path.isfile(f):
+                try:
+                    paras = docxtext.paragraphs(f)
+                except Exception as exc:                 # noqa: BLE001  a source, not the target
+                    return [], f"it could not be read ({exc})."
+                break
+        if paras is None or hi >= len(paras):
+            return [], "the document has no such paragraph."
+        return list(paras[lo:hi + 1]), None
+    words, why = name.split(" "), None
+    for k in range(len(words)):                          # "see results/out.txt:12"
+        lines, bad = _open_cited(" ".join(words[k:]), root)
+        why = why or bad
+        if lines is not None:
+            if not 1 <= lo <= hi <= len(lines):
+                return [], f"the file has {len(lines)} lines."
+            return lines[lo - 1:hi], None
+    return [], f"it {why}"
+
+
+def _found(quote, line):
+    """Is `quote` in `line`, verbatim and not as a piece of another number?
+
+    `0.94` occurs inside `0.9412`, `N = 10` inside `N = 100` and `.30` inside `-.30`; see
+    `docxtext.cuts_number`, the one definition every tool uses.
+    """
+    return docxtext.quote_at(line, quote.strip()) >= 0
 
 
 def merged_wordings(edits):

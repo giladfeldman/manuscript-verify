@@ -35,9 +35,8 @@ Usage:
     python coherence.py --doc M.docx [--json out.json] [--emit-edits edits.yaml]
                         [--alpha .05] [--max-findings N]
 """
-import argparse, json, os, re, sys, zipfile
+import argparse, json, os, re, sys
 from collections import Counter, defaultdict
-from lxml import etree
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -57,6 +56,7 @@ import examined                                                  # noqa: E402
 import provenance                                                # noqa: E402
 import effectsize_ci                                             # noqa: E402
 import numfmt                                                    # noqa: E402
+import sections                                                  # noqa: E402
 
 
 
@@ -69,9 +69,12 @@ import numfmt                                                    # noqa: E402
 # narrowing cannot be applied to only one of them.
 # THE SERIAL COMMA IS ONE SEPARATOR: `Tables 1-6, and 8` must not stop at the comma, or
 # Table 8 is reported as never referred to.
+#
+# A LABEL MAY CARRY A LETTER: supplements number `Table S1` and appendices `Table A2`.
+_LABEL_NO = r"(?:(?!to\d)[A-Z]{1,2})?\d+"
 XREF_RE = re.compile(
-    r"\b(Table|Figure)s?[  ]+"
-    r"(\d+(?:[  ]*(?:,[  ]*(?:and|&)|,|and|to|-|–|&)[  ]*\d+)*)", re.I)
+    r"\b(Table|Figure|Fig)(s?)\.?[  ]+"
+    rf"({_LABEL_NO}(?:[  ]*(?:,[  ]*(?:and|&)|,|and|to|-|–|&)[  ]*{_LABEL_NO})*)", re.I)
 
 
 def paragraphs(path):
@@ -122,8 +125,14 @@ TYPO = str.maketrans({
 })
 
 
+# A SUPERSCRIPT RIGHT AFTER A DIGIT IS A FOOTNOTE MARKER OR AN EXPONENT, NEVER A FURTHER
+# DIGIT: folding it to `2` would read `p = .03²` as `.032`. It becomes a space, so the
+# number ends where the author ended it.
+SUPER_AFTER_DIGIT = re.compile(r"(?<=\d)[²³]")
+
+
 def normalise(s):
-    out = s.translate(TYPO)
+    out = SUPER_AFTER_DIGIT.sub(" ", s).translate(TYPO)
     assert len(out) == len(s), (
         "typographic normalisation must be strictly 1:1 -- otherwise every anchor "
         "offset shifts and findings anchor on the wrong text")
@@ -135,17 +144,15 @@ def normalised(paras):
 
 
 def dec(s):
-    s = s.strip().lstrip("-")
-    return len(s.split(".")[1]) if "." in s else 0
+    return numfmt.dec(s)
 
 
 def val(s):
-    s = s.strip()
-    neg = s.startswith("-")
-    s = s.lstrip("-")
-    if s.startswith("."):
-        s = "0" + s
-    return (-1 if neg else 1) * float(s)
+    """The printed number as a float. Raises ValueError where the text is not a number."""
+    d = numfmt.number(s)
+    if d is None:
+        raise ValueError(f"not a printed number: {s!r}")
+    return float(d)
 
 
 # --------------------------------------------------------------------------- findings
@@ -162,6 +169,10 @@ class Findings:
         # looks. These are printed with the run and written into the JSON, because a
         # guess made silently is indistinguishable from a fact.
         self.notes = []
+        # Explanations that take nothing away from the result: how a boundary was chosen,
+        # what a check leaves out on purpose. Kept apart from `notes`, because the coverage
+        # report reads those as things that were NOT established.
+        self.remarks = []
         # WHERE each check found its candidates — see `examined.py`.
         self.examined = examined.Examined()
 
@@ -243,6 +254,9 @@ class Findings:
     def note(self, msg):
         self.notes.append(msg)
 
+    def remark(self, msg):
+        self.remarks.append(msg)
+
 
 # --------------------------------------------------------------------------- p-values
 # A reported test statistic, its df, and its p value are three numbers with one degree of
@@ -253,16 +267,54 @@ class Findings:
 # t-test) return Welch-corrected degrees of freedom, so a manuscript that corrects for
 # unequal variances prints `t(38.4)` or `F(1, 42.31)`. Demanding `\d+` would skip those
 # statistics with nothing recording it.
+#
+# EVERY NUMBER IS READ WHOLE OR NOT AT ALL. `p = 2.9e-4` read as `2.9`, or `F = 1,024` as
+# `1`, is a wrong number this tool then objects to. So a number may carry thousands commas
+# or an exponent, and `_END` refuses a match that stops in the middle of one (a decimal
+# comma such as `p = 0,017` included). What is refused is counted in the run's limits.
+_EXP = r"(?:[eE][-+]?\d+|\s*[x×*·]\s*10\s*(?:\^\s*[-+]?\d+|[-+⁻][\d⁰¹⁴-⁹]+))?"
+_THOUSANDS = r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?"
+_NUM = rf"(?:{_THOUSANDS}|\d*\.?\d+){_EXP}"
+_END = r"(?!\d|[.,]\d|[eE][-+]?\d|\s*[x×*·]\s*10|\^|(?<=10)[-+⁻][\d⁰¹⁴-⁹])"
+_OP = r"<=|>=|[<>=≤≥]"
+_DF = rf"(?:{_THOUSANDS}|\d+(?:\.\d+)?)"
+# APA PRINTS THE df IN SQUARE BRACKETS when the whole report is already in parentheses.
+_OPEN, _CLOSE = r"\s*[(\[]\s*(?:df\s*=\s*)?", r"\s*[)\]]\s*"
+_F_DF = _OPEN + rf"(?P<df1>\d+(?:\.\d+)?)\s*,\s*(?P<df2>{_DF})" + _CLOSE
+# `χ2(1, N = 200)` IS THE APA FORM: the sample size travels inside the parenthesis.
+_CHI = r"(?:χ|\b[Cc]hi|(?<!\w)X(?=\s*2))\s*-?\s*(?:2|squared?)?"
+# THE p MUST STAND ALONE. Without the boundary the `p` of `η2p = .14` is read as a p value.
+# The text between the statistic and its p may not run into another sentence.
+# NOR INTO ANOTHER TEST: in `t(38) = 0.20; gender did, p < .01` the p is gender's. Such a p
+# is counted as unchecked. `; p = .84` and `; d = 0.06, p = .84` still belong to the t.
+_NEXT_TEST = (r"(?!;(?!\s*[^\s;,]{1,6}\s*[(<>=≤≥]))"
+              r"(?!\b(?:but|whereas|while|although|and\s+(?:the|an?)|correlation|(?<!tailed\s)(?<!sided\s)tests?"
+              r"|Mann|Fisher|Wilcoxon|Sobel|Kruskal|Friedman|McNemar)\b)")
+# `p < 10^-4`: a power of ten with nothing before it.
+_TEN = r"10\s*(?:\^\s*[-+]?\d+|[-+⁻][\d⁰¹⁴-⁹]+)"
+_P = (rf"(?:(?![.!?]\s+[A-Z])(?![Ftr]\[){_NEXT_TEST}[^)]){{0,40}}?(?<!\w)(?P<claim>(?P<sym>[pP](?:[ -]values?)?)\s*"
+      rf"(?P<op>{_OP})\s*(?P<p>{_TEN}|\d*\.?\d+{_EXP}){_END})")
+
+
+def _stat(sign=""):
+    return rf"(?P<sop>{_OP})\s*(?P<stat>{sign}{_NUM}){_END}"
+
+
 P_PATTERNS = [
-    ("F", re.compile(r"\bF\s*\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)\s*=\s*(\d*\.?\d+)"
-                     r"[^)]{0,40}?p\s*(<|>|=)\s*(\.?\d*\.?\d+)")),
-    ("t", re.compile(r"\bt\s*\(\s*(\d+(?:\.\d+)?)\s*\)\s*=\s*(-?\d*\.?\d+)"
-                     r"[^)]{0,40}?p\s*(<|>|=)\s*(\.?\d*\.?\d+)")),
-    ("r", re.compile(r"\br\s*\(\s*(\d+)\s*\)\s*=\s*(-?\.?\d*\.?\d+)"
-                     r"[^)]{0,40}?p\s*(<|>|=)\s*(\.?\d*\.?\d+)")),
-    ("chi2", re.compile(r"(?:χ|chi)\s*2?\s*\(\s*(\d+)\s*\)\s*=\s*(\d*\.?\d+)"
-                        r"[^)]{0,40}?p\s*(<|>|=)\s*(\.?\d*\.?\d+)")),
+    ("F", re.compile(r"\bF" + _F_DF + _stat() + _P)),
+    ("t", re.compile(r"\bt" + _OPEN + rf"(?P<df1>{_DF})" + _CLOSE + _stat("-?") + _P)),
+    ("r", re.compile(r"\br" + _OPEN + rf"(?P<df1>{_DF})" + _CLOSE + _stat("-?") + _P)),
+    ("chi2", re.compile(_CHI + _OPEN + rf"(?P<df1>{_DF})\s*(?:,\s*[Nn]\s*=\s*{_DF})?"
+                        + _CLOSE + _stat() + _P)),
 ]
+# LOOSE, AND ONLY EVER USED TO COUNT: a p value, and a test statistic in any notation. A p
+# printed after a statistic that no pattern above read is reported as unchecked.
+P_SHAPED = re.compile(
+    r"(?<!\w)[pP]s?(?:[ _-]?(?:values?|two|one|adj|bonf|unc|holm|corr|fdr|tukey|perm)[\w-]*)*"
+    r"(?:\s*\([^()]{1,20}\))?\s*(?:<=|>=|[<>=≤≥≈~]|(?:of|was|is|were)\b)\s*-?\.?\d", re.I)
+STAT_SHAPED = re.compile(
+    r"(?<![A-Za-z])(?:[FtrzZUHWQ]|χ|[Cc]hi|X(?=\s*2))s?(?:\s*-?\s*(?:2|squared?))?"
+    r"\s*(?:[(\[][^()\[\]]{1,40}[)\]])?\s*(?:<=|>=|[<>=≤≥≈~])\s*-?\.?\d")
 
 
 def _p_from(kind, stat, dfs):
@@ -301,14 +353,22 @@ def recompute_p(kind, m):
     # float(), not int(): Welch corrections make df fractional, and scipy's
     # distributions take real-valued degrees of freedom directly.
     if kind == "F":
-        dfs = (float(m.group(1)), float(m.group(2))); s = m.group(3)
+        dfs = (val(m["df1"]), val(m["df2"]))
     elif kind in ("t", "r", "chi2"):
-        dfs = (float(m.group(1)),); s = m.group(2)
+        dfs = (val(m["df1"]),)
     else:
         return None
+    if min(dfs) <= 0:
+        return None
+    s = m["stat"]
     half = 0.5 * (10 ** -dec(s))
     v = abs(val(s))
     lo_stat, hi_stat = max(v - half, 0.0), v + half
+    # `F(1, 38) < 1` BOUNDS THE STATISTIC ON ONE SIDE, so p is bounded on the other.
+    if m["sop"] in ("<", "<=", "≤"):
+        lo_stat, hi_stat = 0.0, v
+    elif m["sop"] in (">", ">=", "≥"):
+        lo_stat, hi_stat = v, float("inf")
     if kind == "r":
         # A CORRELATION AT THE CEILING MUST NOT SWITCH THE CHECK OFF.
         # r = 1.00 puts the interval's top at 1.005; rejecting |r| >= 1 would drop the
@@ -332,7 +392,7 @@ def recompute_p(kind, m):
 # EVERY ALTERNATIVE HERE HAS TO BE ABOUT THE p VALUE. A bare `\bcorrected\b` would match
 # "we corrected a typographical error" and switch the check off for that paragraph.
 NOT_RAW_TWO_TAILED = re.compile(
-    r"\bone[-\s]?(?:tail|side)(?:ed)?\b|\bsingle[-\s]?tail(?:ed)?\b"
+    r"\b(?:one|1)[-\s]?(?:tail|side)(?:ed)?\b|\bsingle[-\s]?tail(?:ed)?\b"
     r"|\bdirectional (?:test|hypothes|prediction|alternative)"
     r"|\bbonferroni\b|\bholm\b|\btukey\b|\bscheff|\b[sš]id[aá]k\b|\bbenjamini\b"
     r"|\b(?:fdr|bh)[-\s]?(?:correct|adjust)|\bfalse discovery rate\b"
@@ -380,9 +440,64 @@ def _dotted(t):
     return text[1:] if text.startswith("0.") else text
 
 
+TWO_TAILED = re.compile(r"\b(?:two|2)[-\s]?(?:tail|side)(?:ed)?\b", re.I)
+
+
+# THE ALPHA THE PAPER SAYS IT USES. Values above .10 are read as a reliability (`α = .85`),
+# a sentence with a citation as somebody else's proposal, and a paragraph that declares a
+# correction as an adjusted level rather than the paper's own.
+STATED_ALPHA = re.compile(
+    # `reached significance at .001` describes a result; a level is called one, or is set.
+    r"(?:α|\balpha\b|\bsignificance(?=\s+(?:levels?|criteri|thresholds?|(?:was|is)\s+(?:set|fixed))))"
+    r"(?:\s+(?:level|criterion|threshold|value))?s?\s*"
+    r"(?:(?:was|is|were)\s+(?:(?:set|fixed)\s+)?(?:(?:to|at)\s+)?|(?:set|fixed)?\s*(?:to|at|of|=)\s*)(0?\.\d+)", re.I)
+
+
+def stated_alphas(npars, default=.05):
+    """Every alpha the document declares for its own tests, or `(default,)` when it is silent."""
+    found = set()
+    for t in npars:
+        if NOT_RAW_TWO_TAILED.search(t):
+            continue
+        for m in STATED_ALPHA.finditer(t):
+            if (0 < val(m.group(1)) <= .10 and not CITATION.search(_sentence_around(t, m.start()))
+                    and not re.search(r"\breliab|\binternal(?:ly)? consisten|\bcronbach|\bscales?\b",
+                                      _sentence_around(t, m.start()), re.I)):
+                found.add(val(m.group(1)))
+    return tuple(sorted(found)) or (default,)
+
+
+def _p_agrees(op, reported, half, p_lo, p_hi):
+    """Can some p in [p_lo, p_hi] make the printed claim true?"""
+    if op == "<":
+        return p_lo < reported
+    if op in ("<=", "≤"):
+        return p_lo <= reported
+    if op == ">":
+        return p_hi > reported
+    if op in (">=", "≥"):
+        return p_hi >= reported
+    # The reported p is rounded too, so compare its interval with the statistic's implied
+    # interval and ask only whether they OVERLAP.
+    return p_lo <= reported + half and p_hi >= reported - half
+
+
+def _crosses(op, reported, p_lo, p_hi, alpha):
+    """Does the whole consistent interval contradict what the printed p says about alpha?
+
+    `p < .10` CLAIMS NOTHING ABOUT .05, AND NEITHER DOES `p > .01`: an inequality decides
+    significance only when its threshold is on the right side of alpha.
+    """
+    claims_sig = reported <= alpha and op not in (">", ">=", "≥")
+    claims_ns = (reported >= alpha and op in (">", ">=", "≥")) or (op == "=" and reported > alpha)
+    return (p_lo > alpha and claims_sig) or (p_hi < alpha and claims_ns)
+
+
 def check_pvalues(paras, F, alpha):
+    """`alpha` is one value, or several when the paper declares more than one level."""
+    alphas = tuple(alpha) if isinstance(alpha, (tuple, list, set)) else (alpha,)
     npars = normalised(paras)
-    exempt = []
+    exempt, unread = [], []
     for i, t in enumerate(npars):
         m_ex = NOT_RAW_TWO_TAILED.search(t)
         if m_ex:
@@ -390,32 +505,39 @@ def check_pvalues(paras, F, alpha):
             # as though it were compares two different quantities.
             exempt.append((i, m_ex.group(0)))
             continue
+        read = []
         for kind, pat in P_PATTERNS:
             for m in pat.finditer(t):
-                op, p_str = m.group(len(m.groups()) - 1), m.group(len(m.groups()))
+                op, p_str = m["op"], m["p"]
                 rng = recompute_p(kind, m)
                 if rng is None:
                     continue
+                read.append(m.span())
                 anchor = paras[i][m.start():m.end()]
-                F.ran("COH-PVAL-01", para=i)
                 p_lo, p_hi = rng
                 reported = val(p_str)
-                if op == "<":
-                    ok = p_lo < reported                 # some consistent p satisfies it
-                elif op == ">":
-                    ok = p_hi > reported
-                else:
-                    # The reported p is rounded too, so compare its interval with the
-                    # statistic's implied interval and ask only whether they OVERLAP.
-                    half_p = 0.5 * (10 ** -dec(p_str))
-                    ok = (p_lo <= reported + half_p) and (p_hi >= reported - half_p)
+                half_p = 0.5 * (10 ** -dec(p_str))
+                ok = _p_agrees(op, reported, half_p, p_lo, p_hi)
+                if not ok and "," in m["stat"] and "." not in m["stat"]:
+                    # `2,500` IS 2500 OR A DECIMAL COMMA, and the two give different p
+                    # values. Nothing is decided on the reading that convicts.
+                    read.pop()
+                    unread.append((i, anchor))
+                    read.append(m.span())
+                    continue
+                F.ran("COH-PVAL-01", para=i)
                 if ok:
                     continue
                 # A DECISION inconsistency -- the whole consistent range falls on the
                 # other side of alpha from the claim -- changes what the paper concludes,
                 # so it is a different severity from a rounding-level disagreement.
-                claim_sig = (reported <= alpha) if op != ">" else False
-                decision = (p_lo > alpha and claim_sig) or (p_hi < alpha and not claim_sig)
+                decision = all(_crosses(op, reported, p_lo, p_hi, a) for a in alphas)
+                # EXACTLY HALF THE TWO-TAILED p IS WHAT A ONE-TAILED TEST GIVES. The
+                # paragraph does not say which was run, so the finding stays but does not
+                # assert that the conclusion is wrong.
+                one_tailed = (kind in ("t", "r") and not TWO_TAILED.search(t)
+                              and _p_agrees(op, reported, half_p, p_lo / 2, p_hi / 2))
+                decision = decision and not one_tailed
                 # THE CHECKER HAS ALREADY COMPUTED p, so it must not ask the author to run
                 # the same call.
                 #
@@ -436,12 +558,22 @@ def check_pvalues(paras, F, alpha):
                        "that means the statistic, the df, or the p value is mistyped."),
                       f"p consistent with {kind} as printed lies in "
                       f"[{p_lo:.5g}, {p_hi:.5g}] (scipy.stats, propagating the printed "
-                      f"statistic's rounding interval); reported p {op} {p_str}",
-                      ("Accept the corrected threshold, or state p to the precision the "
+                      f"statistic's rounding interval); reported p {op} {p_str}"
+                      + ("; the reported p would follow from a ONE-TAILED test, which this "
+                         "paragraph does not mention" if one_tailed else ""),
+                      ("If the test was one-tailed, say so beside it. Otherwise correct "
+                       "the p value." if one_tailed and not fixed_p else
+                       "Accept the corrected threshold, or state p to the precision the "
                        "statistic supports." if fixed_p else
-                       "The consistent interval straddles every conventional threshold, "
-                       "so no true inequality follows from the statistic as printed."),
-                      replace=fixed_p, at=m.start(),
+                       "The statistic as printed does not determine a single p, so no "
+                       "value is proposed: check the statistic, its df and the p against "
+                       "the analysis output."),
+                      # ONLY THE p IS REPLACED. With the whole match as the anchor, the
+                      # change would delete the statistic and its df from the sentence.
+                      find=paras[i][m.start("claim"):m.end("claim")] if fixed_p else None,
+                      replace=fixed_p and fixed_p.replace(
+                          "p", paras[i][m.start("sym"):m.end("sym")], 1),
+                      at=m.start("claim") if fixed_p else m.start(),
                       source="document" if fixed_p else None,
                       source_ref=f"{F.document}:para {i}" if fixed_p else None,
                       source_quote=anchor if fixed_p else None,
@@ -450,6 +582,28 @@ def check_pvalues(paras, F, alpha):
                           f"[{p_lo:.5g}, {p_hi:.5g}]; every value in that interval "
                           f"satisfies {fixed_p} and none satisfies the printed "
                           f"p {op} {p_str}" if fixed_p else None))
+        # A p PRINTED AFTER A TEST STATISTIC THAT NOTHING ABOVE READ. Counted by the p, so
+        # one report is one entry however many symbols lead up to it.
+        prev = 0
+        for q in P_SHAPED.finditer(t):
+            if any(lo <= q.start() < hi for lo, hi in read):
+                prev = q.end()
+                continue
+            lo = max(prev, _sentence_bounds(t, q.start())[0], q.start() - 200)
+            stats = [x for x in STAT_SHAPED.finditer(t, lo, q.start())
+                     if not any(a <= x.start() < b for a, b in read)]
+            if stats:
+                tail = re.match(r"[\d.,eE]*\d", t[q.end():])
+                unread.append((i, paras[i][stats[-1].start():
+                                           q.end() + (tail.end() if tail else 0)]))
+            prev = q.end()
+    if unread:
+        F.note(f"COH-PVAL-01 did not check {len(unread)} p value(s) printed with a test "
+               f"statistic, because the statistic has no degrees of freedom beside it, is a "
+               f"test this check does not recompute, or is written in a form it does not "
+               f"read: "
+               + "; ".join(f"para {i} ({w[:70]!r})" for i, w in unread[:6])
+               + ("; ..." if len(unread) > 6 else ""))
     if exempt:
         # A SKIPPED PARAGRAPH IS PART OF THE RESULT. Without this note a paper reporting
         # directional tests throughout gets a clean COH-PVAL-01 and no statement that most
@@ -473,7 +627,10 @@ DF_WINDOW = 40
 # ("*p < .05. N = 340.") are table notes too, and an em dash ("Note— N = 143") is used.
 # The word needs a terminator, so "Notes on the methodology show N = 40" is not one.
 NOTE_SHAPED = re.compile(r"\s*(?:Notes?\s*[.:–—-]"          # Note. / Note: / Notes. / Note—
-                         r"|[a-z]?N\s*=\s*\d"               # a specific note: aN = 342.
+                         r"|[a-z](?-i:N)\s*=\s*\d"          # a specific note: aN = 342.
+                         # An unmarked N opens a note only when nothing but the number
+                         # follows: `N = 240 participants were recruited` is a sentence.
+                         r"|(?-i:N)\s*=\s*[\d,]*\d\s*(?:[.;,]|$)"
                          r"|\*+\s*p\s*[<>=])", re.I)        # a probability note: *p < .05.
 
 # THE SAMPLE SIZE A PARAGRAPH STATES. Uppercase N only — a lowercase `n = 40` is
@@ -483,21 +640,34 @@ NOTE_SHAPED = re.compile(r"\s*(?:Notes?\s*[.:–—-]"          # Note. / Note: 
 # THE SUPERSCRIPT MARKER OF A SPECIFIC NOTE IS PART OF THE MARKER, NOT OF A WORD. `\bN`
 # does not match the `N` of `aN = 342`, because `a` and `N` are both word characters. The
 # lookbehind keeps `meanN = 5` out, and the case stays significant so `n = 40` is ignored.
-STATED_N = re.compile(r"(?<![A-Za-z0-9])[a-z]?N\s*=\s*(\d+)")
+STATED_N = re.compile(rf"(?<![A-Za-z0-9])[a-z]?N\s*=\s*({_THOUSANDS}|\d+)(?!\d|[.,]\d)")
+DF_PAIR = re.compile(r"\bF" + _F_DF.rstrip(r"\s*"))
+# DESIGNS WHOSE ERROR df IS NOT BOUNDED BY N. With repeated measures or a multilevel model
+# the denominator counts observations or is estimated, so it can pass N, and equality with
+# N can then be a coincidence.
+NOT_BETWEEN = re.compile(
+    r"\brepeated[-\s]measures?\b|\bwithin[-\s](?:subjects?|participants?|persons?)\b"
+    r"|\bmulti-?level\b|\bmixed[-\s](?:effects?|models?|linear|design|anova)\b"
+    r"|\bhierarchical linear\b|\bsatterthwaite\b|\bkenward\b"
+    r"|\brandom (?:intercepts?|slopes?|effects?)\b", re.I)
 
 
 def check_df_vs_n(paras, F, parts=None):
-    """The reported residual df equals the sample size the table states. It cannot.
+    """The reported residual df equals the sample size the table states.
 
     A manuscript may print the GROUP SIZE as the residual df, e.g. `F(1, 240)` where the
     stated sample is 240.
 
-    WHAT IS ESTABLISHED IS THE IMPOSSIBILITY, NOT THE CORRECTION. Every design estimates
-    at least an intercept and one contrast, so df2 <= N - 2 always; df2 == N means no
-    parameter was estimated at all. But `df1 == 1` is equally consistent with a two-group
-    one-way (N - 2), a 2x2 interaction (N - 4), a one-covariate ANCOVA (N - 3) and a
-    within-subject contrast, so the CORRECT df2 cannot be read off the F. No replacement
-    is written: a tracked change is acting on the finding and must be gated on proof.
+    WHAT CARRIES THE FINDING IS THE IDENTITY WITH THE GOVERNING NOTE'S N, not a bound that
+    holds for every design. With independent observations the model estimates an intercept
+    and df1 effects, so df2 <= N - df1 - 1. Repeated-measures and multilevel designs have
+    no such bound, so a document that mentions one gets a flag and not a must. Neither
+    case shows the CORRECT df2: `df1 == 1` fits a two-group one-way (N - 2), a 2x2
+    interaction (N - 4) and a one-covariate ANCOVA (N - 3). No replacement is written.
+
+    BETWEEN THE BOUND AND N THE READING IS WEAKER. `F(3, 238)` beside N = 240 is too large
+    for independent groups and is flagged. `F(1, 239)` is what a within-participants
+    contrast on 240 people prints, so it is only counted in the run's limits.
 
     THE ITERATION IS OVER F STATISTICS, NOT OVER NOTES. Otherwise:
 
@@ -527,7 +697,7 @@ def check_df_vs_n(paras, F, parts=None):
     # counts as note-shaped includes APA's specific and probability notes.
     notes, prose_notes = [], []
     for i, t in enumerate(npars):
-        ns = [int(x) for x in STATED_N.findall(t)]
+        ns = [int(val(x)) for x in STATED_N.findall(t)]
         if not ns:
             continue
         (notes if NOTE_SHAPED.match(t) else prose_notes).append((i, ns))
@@ -536,9 +706,17 @@ def check_df_vs_n(paras, F, parts=None):
     method_at = method_para(npars)
     undecided = 0
     cleared_by_prose = 0
+    fractional = contrast = 0
+    open_design = any(NOT_BETWEEN.search(t) for t in npars)
     for j, t in enumerate(npars):
-        for m in re.finditer(r"\bF\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", t):
-            df1, df2 = int(m.group(1)), int(m.group(2))
+        for m in DF_PAIR.finditer(t):
+            df1, df2 = val(m["df1"]), val(m["df2"])
+            # A Welch or Satterthwaite df is estimated, not counted, so it says nothing
+            # about N. `240.0` is a whole number and is compared like any other.
+            if df1 != int(df1) or df2 != int(df2):
+                fractional += 1
+                continue
+            df1, df2 = int(df1), int(df2)
             # A CANDIDATE IS AN F THIS CHECK EXTRACTED, not one it managed to decide, and
             # not one whose numerator df happens to be 1. `F(2, 300)` beside a stated
             # N = 300 is exactly as impossible as `F(1, 300)`; returning before `F.ran`
@@ -573,7 +751,13 @@ def check_df_vs_n(paras, F, parts=None):
             # describe, and statistics the prose CLEARED are still counted.
             if from_prose:
                 cleared_by_prose += 1
-            if df2 not in ns:
+            n_only = ns[0] if len(set(ns)) == 1 else None
+            over = (df2 not in ns and n_only is not None and not from_prose
+                    and not open_design and n_only - df1 - 1 < df2 < n_only)
+            if over and df1 == 1:
+                contrast += 1
+                continue
+            if df2 not in ns and not over:
                 continue
             attrib = _attribution(npars, j, m.start(), method_at)
             if attrib == "stated":
@@ -582,7 +766,10 @@ def check_df_vs_n(paras, F, parts=None):
             evidence = (f"the governing {'table note' if not from_prose else 'sentence'} "
                         f"(paragraph {i}) states "
                         f"N = {', '.join(str(n) for n in dict.fromkeys(ns))}, and the "
-                        f"reported residual df equals it"
+                        + (f"reported residual df is {df2}, above the {n_only - df1 - 1} "
+                           f"that {n_only} independent observations leave after an "
+                           f"intercept and {df1} effect(s)" if over else
+                           "reported residual df equals it")
                         + ("; it is PROSE rather than a table note, so which analysis "
                            "it describes is not established -- ADJUDICATE"
                            if from_prose else ""))
@@ -594,18 +781,43 @@ def check_df_vs_n(paras, F, parts=None):
                 evidence += ("; the sentence carrying this value attributes it to another "
                              "work, so the defect, if any, is in that article -- "
                              "ADJUDICATE before changing anything here")
-            F.add("COH-DF-01", "flag" if (ambiguous or attrib == "cited") else "must",
+            # ANOTHER STATED SAMPLE THAT FITS THIS F EXACTLY makes the note's N a
+            # coincidence: in a paper with several studies the next table may describe
+            # a different one.
+            fits = next(((k, n) for k, more in notes + prose_notes for n in more
+                         if n not in ns and df2 == n - df1 - 1), None)
+            if fits and not over:
+                evidence += (f"; but paragraph {fits[0]} states N = {fits[1]}, which gives "
+                             f"exactly this df, so the F may describe that sample -- "
+                             f"ADJUDICATE")
+            if open_design and not over:
+                evidence += ("; this document mentions a repeated-measures or multilevel "
+                             "analysis, where the error df is not bounded by N -- "
+                             "ADJUDICATE")
+            F.add("COH-DF-01",
+                  "flag" if (ambiguous or attrib == "cited" or from_prose or fits
+                             or open_design or over) else "must",
                   j, paras[j][m.start():m.end()],
-                  "the reported residual df equals the sample size stated for this table",
-                  ("Every design estimates at least an intercept and one contrast, so the "
-                   "residual df is at most N - 2; a residual df equal to N means no "
-                   "parameter was estimated. WHICH value is correct depends on the design "
-                   "-- N - 2 for a two-group one-way, N - 3 with one covariate, N - 4 for "
-                   "a 2x2 interaction -- and that cannot be read off an F statistic, so "
-                   "this check reports the impossibility and proposes no number."),
+                  ("the reported residual df is larger than the stated sample size allows "
+                   "for independent groups" if over else
+                   "the reported residual df equals the sample size stated for this table"),
+                  ("With independent observations the model uses up an intercept and one "
+                   "df per effect, so the residual df is at most N - df1 - 1. (Repeated-"
+                   "measures and multilevel designs are not bounded this way.) WHICH value "
+                   "is correct depends on the design -- N - 2 for a two-group one-way, "
+                   "N - 3 with one covariate, N - 4 for a 2x2 interaction -- and that "
+                   "cannot be read off an F statistic, so no number is proposed."),
                   evidence,
                   "Read df off the fitted model rather than typing it.",
                   replace=None, at=m.start())
+    if fractional:
+        F.note(f"COH-DF-01 did not compare {fractional} F statistic(s) with a fractional "
+               f"df: a corrected df is estimated and is not tied to the sample size.")
+    if contrast:
+        F.note(f"COH-DF-01 left {contrast} F statistic(s) undecided whose residual df is one "
+               f"less than the stated N: that is right for a within-participants contrast "
+               f"and wrong for two independent groups, and the text does not say which "
+               f"it is.")
     if cleared_by_prose:
         F.note(f"COH-DF-01 decided {cleared_by_prose} of {F.checked['COH-DF-01']} F "
                f"statistics against a PROSE sentence stating an N rather than a table "
@@ -923,8 +1135,8 @@ ES_CI_BOUNDS = re.compile(
     r"CI\s*=?\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]")
 # The same F pattern `check_pvalues` uses, without the p value: here the F is being read as
 # the SOURCE of an effect size rather than checked against a p.
-F_GOVERNING = re.compile(r"\bF\s*\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)\s*=\s*"
-                         r"(\d*\.?\d+)")
+F_GOVERNING = re.compile(rf"\bF\s*[(\[]\s*(\d+(?:\.\d+)?)\s*,\s*({_DF})\s*[)\]]\s*=\s*"
+                         rf"({_NUM}){_END}")
 # A correlation with its interval. The bracketed bounds are OPTIONAL: a table header prints
 # `r [95% CI]` with the bounds in the cells below it, and the finding is still real there —
 # THE WHOLE LEVEL, NOT ITS LAST TWO DIGITS. `(\d\d)%` would read a Sidak-adjusted
@@ -944,7 +1156,7 @@ def _f_implies(fm, es):
     printed effect size is a check the sentence itself has to pass before its numbers are
     treated as one result.
     """
-    df1, df2, f = float(fm.group(1)), float(fm.group(2)), float(fm.group(3))
+    df1, df2, f = val(fm.group(1)), val(fm.group(2)), val(fm.group(3))
     if df1 <= 0 or df2 <= 0 or f <= 0:
         return False
     implied = effectsize_ci.eta2p_point(f, df1, df2)
@@ -1035,7 +1247,7 @@ def _recompute_interval(paras, npars, i, m, level, idx):
             f"no F statistic in this sentence implies the effect size printed here: "
             + "; ".join(
                 f"{x.group(0)!r} gives "
-                f"{effectsize_ci.eta2p_point(float(x.group(3)), float(x.group(1)), float(x.group(2))):.4f}"
+                f"{effectsize_ci.eta2p_point(val(x.group(3)), val(x.group(1)), val(x.group(2))):.4f}"
                 for x in here)
             + f", not {es}. None of them can be shown to be the analysis this interval "
               f"belongs to, so no interval was recomputed from it")
@@ -1049,7 +1261,7 @@ def _recompute_interval(paras, npars, i, m, level, idx):
     got = {}
     for j, fm in cands:
         new = effectsize_ci.eta2p_ci_from_printed(
-            fm.group(3), float(fm.group(1)), float(fm.group(2)), level, lo, hi)
+            fm.group(3), val(fm.group(1)), val(fm.group(2)), level, lo, hi)
         got[new] = (j, fm)
     if None in got:
         return None, None, None, (
@@ -1089,7 +1301,6 @@ def _recompute_interval(paras, npars, i, m, level, idx):
 # so the F, the df, the point estimate and the interval are four cells of one ROW, and the
 # level is a fifth cell in the header. Everything needed to recompute is printed, so the
 # checker reads the grid instead of asking the author to do the arithmetic.
-# the table the note sits under, after the note branch's own fix changed nothing.)
 TABLE_ES_CELL = re.compile(r"^\s*(-?[\d.]+)\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]\s*$")
 # A CELL THIS TOOL CANNOT READ IS NOT A CELL WITH NOTHING IN IT. `TABLE_ES_CELL` is
 # anchored at both ends, so `.28 [.20, .36]*` (a significance star, an en-dash range, a
@@ -1173,8 +1384,33 @@ def _table_row_interval(row, es_c, f_c, df_c, level):
                   + new[1] + cell[m.end(3):]), None
 
 
-def check_ci_level(paras, F, parts=None, tables=None):
+def _level_is(printed, level):
+    """`90`, `90.0` and `90.00` are one level: compared as numbers, not as text."""
+    return abs(float(printed) - level) < 1e-9
+
+
+# AN INTERVAL PRINTED BESIDE A BOUNDED EFFECT SIZE, in any form. Used only to count the
+# ones the patterns below do not read: no level, `CI95%`, "95% confidence interval".
+ES_INTERVAL_SHAPED = re.compile(
+    rf"{BOUNDED_ES}\s*[=≈]\s*-?\d*\.?\d+[^=]{{0,30}}?(?:\bCI|\d\s*%\s*conf|"
+    r"\[\s*-?\d*\.?\d+\s*[,;-])")
+
+
+def check_ci_level(paras, F, parts=None, tables=None, alphas=None):
     npars = normalised(paras)
+    # BOTH LEVELS BELONG TO alpha = .05: 90% for the bounded family, 95% for the rest. A
+    # paper that tests only at another alpha takes other levels (98% and 99% at .01), so
+    # none of its intervals may be judged by this rule.
+    alphas = stated_alphas(npars) if alphas is None else tuple(alphas)
+    if .05 not in alphas:
+        n = (sum(len(ES_INTERVAL_SHAPED.findall(t)) + len(R_CI.findall(t)) for t in npars)
+             + sum(_es_ci_columns(tb) is not None for tb in tables or []))
+        F.ran("COH-CILEVEL-01", n, para=None, parsed=False)
+        F.note(f"COH-CILEVEL-01 did not judge the {n} interval(s) it found: this document "
+               f"tests at alpha = {', '.join(_dotted(a) for a in alphas)}, and the 90% and "
+               f"95% levels this check expects belong to alpha = .05.")
+        return
+    unread = []
     spans = part_spans(paras, parts)
     method_at = method_para(npars)
     idx = _es_ci_index(npars)
@@ -1187,7 +1423,6 @@ def check_ci_level(paras, F, parts=None, tables=None):
     # here would be two independent answers to one question, free to drift the moment
     # either branch grows an exemption the other lacks. The note asserts "every interval in
     # this table is being corrected", so it reads the corrections.
-    # "every interval in this table is being corrected", so it reads the corrections.
     #
     #   ok           already at 90%, nothing to move
     #   corrected    this run rewrites it to 90%
@@ -1197,9 +1432,13 @@ def check_ci_level(paras, F, parts=None, tables=None):
         # `(?<![\d.])(\d\d(?:\.\d+)?)` -- the WHOLE level. `(\d\d)` reads an adjusted
         # "99.17% CI" as a seventeen per cent interval, i.e. the tool invents a number
         # that is not in the manuscript and then objects to it.
-        for m in re.finditer(
-                rf"({BOUNDED_ES})\s*=\s*[-\d.]+\s*,?\s*(?<![\d.])(\d\d(?:\.\d+)?)\s*%\s*CI",
-                t):
+        level_ms = list(re.finditer(
+            rf"({BOUNDED_ES})\s*=\s*[-\d.]+\s*,?\s*(?<![\d.])(\d\d(?:\.\d+)?)\s*%\s*CI",
+            t))
+        starts = {m.start() for m in level_ms}
+        unread += [(i, paras[i][x.start():x.end()]) for x in ES_INTERVAL_SHAPED.finditer(t)
+                   if x.start() not in starts]
+        for m in level_ms:
             anchor = paras[i][m.start():m.end()]
             F.ran("COH-CILEVEL-01", para=i)
             # AN ADJUSTED INTERVAL IS THE CORRECT INTERVAL FOR AN ADJUSTED TEST, and once
@@ -1215,7 +1454,7 @@ def check_ci_level(paras, F, parts=None, tables=None):
                 es_state[i].append(("stated", "it is explicitly attributed to another work, "
                                   "so it stays as printed", anchor))
                 continue                      # explicitly another paper's value
-            if m.group(2) == "90":
+            if _level_is(m.group(2), 90):
                 es_state[i].append(("ok", None, anchor))
                 continue
             # RELABELLING IS NOT RECOMPUTING, and the answer is to RECOMPUTE, not to stop
@@ -1344,16 +1583,22 @@ def check_ci_level(paras, F, parts=None, tables=None):
             # cor.test(conf.level = 0.95)" is telling them to undo the correction.
             if NOT_RAW_TWO_TAILED.search(t):
                 continue
-            if m.group(3) == "95":
+            if _level_is(m.group(3), 95):
                 continue
             # THE OTHER HALF OF THE AGREED RULE. A correlation is signed, so nothing is
             # gained by the 90% correspondence and the conventional 95% interval is the
             # right one — and here too the answer to "relabelling is not recomputing" is to
             # RECOMPUTE. r and its df determine the Fisher-z interval completely; `r(210)`
-            # means n = 319, and using the df as the sample size would narrow every
+            # means n = 212, and using the df as the sample size would misstate every
             # interval in the paper.
+            #
+            # FOR A SIMPLE CORRELATION. A partial correlation controlling for k variables
+            # has df = n - 2 - k and standard error 1 / sqrt(n - k - 3), so with
+            # `df + 2` in the place of n the same formula gives its interval too. A rank
+            # correlation's standard error differs, so its bounds are not written.
             fixed = None
-            if m.group(4) is not None and effectsize_ci.available():
+            ranked = re.search(r"spearman|rank[-\s](?:order\s+)?correlation|kendall", t, re.I)
+            if m.group(4) is not None and effectsize_ci.available() and not ranked:
                 new = effectsize_ci.r_ci_from_printed(
                     m.group(2), int(m.group(1)) + 2, effectsize_ci.level_for("r"),
                     m.group(4), m.group(5))
@@ -1377,9 +1622,12 @@ def check_ci_level(paras, F, parts=None, tables=None):
                   ("r is signed and is not bounded at zero, so it is not in the "
                    "F-derived family; the conventional 95% interval is correct."),
                   f"printed level {m.group(3)}%; expected 95%"
-                  + (f"; recomputed from r = {m.group(2)} and n = {int(m.group(1)) + 2} "
+                  + (f"; recomputed from r = {m.group(2)} and its df = {m.group(1)} "
                      f"(Fisher z) the 95% interval is {fixed[fixed.index('['):]}"
                      if fixed else
+                     "; no correction is proposed because the paragraph names a rank "
+                     "correlation, whose interval the Fisher z formula used here does not "
+                     "give exactly" if ranked else
                      "; no correction is proposed because this occurrence prints no "
                      "interval bounds to recompute" if m.group(4) is None else
                      f"; no correction is proposed because r printed to "
@@ -1404,10 +1652,16 @@ def check_ci_level(paras, F, parts=None, tables=None):
                   source_quote=anchor if fixed and attrib_r != "cited" else None,
                   layer=("1-numbers-certain" if fixed and attrib_r != "cited" else None),
                   derivation=(f"the 95% interval {fixed[fixed.index('['):]} was computed "
-                              f"from r = {m.group(2)} and n = {int(m.group(1)) + 2} by the "
+                              f"from r = {m.group(2)} and df = {m.group(1)} by the "
                               f"Fisher z transform"
                               if fixed and attrib_r != "cited" else None))
 
+    if unread:
+        F.note(f"COH-CILEVEL-01 did not check {len(unread)} interval(s) printed beside a "
+               f"zero-bounded effect size, because the level is missing or written in a form "
+               f"this check does not read: "
+               + "; ".join(f"para {i} ({w[:60]!r})" for i, w in unread[:6])
+               + ("; ..." if len(unread) > 6 else ""))
     # THE SAME RULE WHERE THESE INTERVALS ACTUALLY LIVE — the results table. The level is
     # in the column header and the bounds are in the cells, so the header, every cell and
     # the note move TOGETHER or nothing moves: a header reading `[90%CI]` over cells still
@@ -1432,7 +1686,7 @@ def check_ci_level(paras, F, parts=None, tables=None):
             # It reaches the author as a comment on the header; no bound is written, for the
             # reason the note gives.
             from tablecells import cell_anchor  # noqa: E402  (imported where it is used)
-            spot = cell_anchor(tb, paras, 0, es_c, head_text) if lvl != "90" else None
+            spot = cell_anchor(tb, paras, 0, es_c, head_text) if not _level_is(lvl, 90) else None
             if spot:
                 label = f"Table {tb['number']}" if tb.get("number") else "an uncaptioned table"
                 F.add("COH-CILEVEL-01", "must", spot[0], head_text,
@@ -1455,9 +1709,9 @@ def check_ci_level(paras, F, parts=None, tables=None):
         first = tb.get("first_para")
         if first is None:
             F.note("COH-CILEVEL-01: a table carries no first paragraph, so it could "
-                   "not be decided whether it belongs to the original article "
-                   "is what says if its interval level may be rewritten at all. It could "
-                   "not be located and was NOT rewritten. Unchecked, not conforming.")
+                   "not be decided whether it belongs to the original article, which is "
+                   "what says if its interval level may be rewritten at all. It was NOT "
+                   "rewritten. Unchecked, not conforming.")
             continue
         if _heading_scope(paras, first) == "original":
             F.note(f"COH-CILEVEL-01: the table at paragraph {first} sits "
@@ -1513,7 +1767,7 @@ def check_ci_level(paras, F, parts=None, tables=None):
             # over bounds computed at 95%, and NO BOUND IS PRINTED. `blocked_rows` being
             # empty is what makes it exactly vacuous: a single unrecomputable interval in
             # the column lands there instead and the header keeps its level.
-            if lvl == "90":
+            if _level_is(lvl, 90):
                 continue
             spot = cell_anchor(tb, paras, 0, es_c, head_text)
             m_lvl = TABLE_LEVEL.search(head_text)
@@ -1555,7 +1809,7 @@ def check_ci_level(paras, F, parts=None, tables=None):
             else:
                 es_state[spot[0]].append(("header-only", None, head_text))
             continue
-        if lvl == "90":
+        if _level_is(lvl, 90):
             for _r, spot, _c, _n in moves:
                 es_state[spot[0]].append(("ok", None, _c))
             for _r, spot, _c in already:
@@ -1654,7 +1908,7 @@ def check_ci_level(paras, F, parts=None, tables=None):
     caption_at = [i for i, t in enumerate(npars)
                   if re.match(r"^(?:Table|Figure)\s+\d+\b", t.strip())]
     note_at = [i for i, t in enumerate(npars)
-               if re.search(r"CI\s*(?:=|indicates?|are)\s*\d\d\s*%\s*confidence", t, re.I)]
+               if re.search(r"CI\s*(?:=|indicates?|are)\s*\d\d(?:\.\d+)?\s*%\s*confidence", t, re.I)]
     for i, t in enumerate(npars):
         mnote = re.search(r"CI\s*(?:=|indicates?|are)\s*(?<![\d.])(\d\d(?:\.\d+)?)"
                           r"\s*%\s*confidence", t, re.I)
@@ -1676,7 +1930,7 @@ def check_ci_level(paras, F, parts=None, tables=None):
         lvl = mnote.group(1)
         # An adjusted level is deliberate, and this tool cannot compute the adjusted
         # equivalent of the 90% correspondence. Same exemption as the two value branches.
-        if NOT_RAW_TWO_TAILED.search(t) or lvl == "90" or not has_eta:
+        if NOT_RAW_TWO_TAILED.search(t) or _level_is(lvl, 90) or not has_eta:
             continue
         # ATTACHMENT, NOT CO-OCCURRENCE. Either the table prints the interval next to the
         # effect size, or the note names the statistic it describes. Anything else is the
@@ -1807,6 +2061,31 @@ HYP_STATED = [re.compile(p, re.I | re.M) for p in (
 HYP_HEAD = re.compile(r"(?:Hypothes[ie]s|H)\s*(?:#|no\.?|number)?", re.I)
 
 
+# `H1` IS ALSO A HISTAMINE RECEPTOR, a heading level and a virus protein. A bare label is
+# read as a hypothesis for certain only when its sentence talks about one, or when the
+# paper states hypotheses under such labels; a label followed by one of these nouns is none.
+H_OTHER = re.compile(r"\s*-?\s*(?:receptors?|(?:receptor )?(?:ant)?agonis\w+|blockers?|"
+                     r"(?:anti)?histamin\w*|histones?|headings?|tags?|proteins?|subunits?|strains?)\b", re.I)
+H_CONTEXT = re.compile(r"\bhypothes|\bsupport|\bconfirm|\bcorroborat|\breject|\bpredict|"
+                       r"\bpre-?regist", re.I)
+H_BIOLOGY = re.compile(r"\bhiston|\binfluenza|\bvirus|\bantigen|\bhistamin|\bantihistamin|\breceptor|\bantagonist|\bblocker", re.I)
+
+
+def _names_a_hypothesis(t, start, end):
+    """True for certain, False when the sentence is about something else, None if unclear."""
+    sent = _sentence_around(t, start)
+    if H_BIOLOGY.search(sent) or re.search(r"\bH\s?0\b", sent):   # H0 against H1 is the test's own pair
+        return False
+    # `[H1]` and `(H1)` are how a paper tags a result or a prediction with its label.
+    tagged = t[:start].rstrip()[-1:] in ("(", "[") and t[end:].lstrip()[:1] in (")", "]")
+    return True if tagged or H_CONTEXT.search(sent) else None
+
+
+# A RANGE IS EXPANDED ONLY SO FAR. `Tables 1-20000` in a document nobody has vetted would
+# otherwise become twenty thousand findings; no paper numbers this many exhibits.
+MAX_RANGE = 200
+
+
 def tabled_hypotheses(tables):
     """[(paragraph, id)] of a table whose column `Hypothesis` holds plain numbers and whose rows say what each one is."""
     out = []
@@ -1829,7 +2108,8 @@ def check_hypotheses(paras, F, context=None, tables=None):
     identifier: a body writing "Hypotheses 6, 7 and 8" contains no `Hypothesis 6`, so
     redline could not place the edit.
     """
-    ref = defaultdict(list)          # id -> [(paragraph, offset, text as printed)]
+    ref = defaultdict(list)          # id -> [(paragraph, offset, text as printed, certain)]
+    wide = []
     stated = {}                      # id -> (paragraph, offset, text as printed)
     # A hypothesis is routinely STATED in the main manuscript and TESTED in the
     # supplement, or the reverse. Scanning one file alone reports both halves as defects.
@@ -1865,11 +2145,19 @@ def check_hypotheses(paras, F, context=None, tables=None):
             for rng in re.finditer(r"(?<![0-9a-z])(\d+)\s*(?:to|-)\s*(\d+)(?![a-z])", span):
                 ids += re.findall(r"\d+[a-z]?", span[at:rng.start()])
                 lo_, hi_ = sorted((int(rng.group(1)), int(rng.group(2))))
-                ids += [str(n) for n in range(lo_, hi_ + 1)]
+                if hi_ - lo_ > MAX_RANGE:
+                    wide.append((i, m.group(0)))
+                else:
+                    ids += [str(n) for n in range(lo_, hi_ + 1)]
                 at = rng.end()
             ids += re.findall(r"\d+[a-z]?", span[at:])
-            for hid in ids:
-                ref[hid.lower()].append((i, m.start(), raw[i][m.start():m.end()]))
+            # `Hypothesis 1, 20 participants` IS NOT A LIST: a number after a bare comma
+            # that runs straight into a word may belong to the next clause.
+            loose = (ids[-1] if len(ids) > 1 and re.search(r",\s*\d+$", span)
+                     and re.match(r"\s+[A-Za-z]|\s*%", t[m.end():]) else None)
+            for k, hid in enumerate(ids):
+                ref[hid.lower()].append((i, m.start(), raw[i][m.start():m.end()],
+                                         not (hid == loose and k == len(ids) - 1)))
         # `H1` in running prose REFERS to Hypothesis 1. Without this a paper that states
         # H1 in its table and writes "H1 was supported" was told its hypothesis is
         # "never tested or referred to again" (mine, D3). The identifier must be glued
@@ -1877,7 +2165,11 @@ def check_hypotheses(paras, F, context=None, tables=None):
         for m in re.finditer(r"\bH(\d+[a-z]?)\b", t):
             if is_statement(m.start()):
                 continue
-            ref[m.group(1).lower()].append((i, m.start(), raw[i][m.start():m.end()]))
+            if H_OTHER.match(t, m.end()):
+                continue
+            ref[m.group(1).lower()].append(
+                (i, m.start(), raw[i][m.start():m.end()],
+                 _names_a_hypothesis(t, m.start(), m.end())))
     for i, hid in tabled_hypotheses(tables):
         stated.setdefault(hid, (i, 0, raw[i].strip()))
     for hid in sorted(set(ref) | set(stated)):
@@ -1887,13 +2179,18 @@ def check_hypotheses(paras, F, context=None, tables=None):
         F.ran("COH-HYP-01",
               para=(stated[hid][0] if hid in stated
                     else (ref[hid][0][0] if ref.get(hid) else None)))
+    unsure = []
     for hid, where in sorted(ref.items()):
         if hid in stated:
             continue
-        here = [w for w in where if w[0] < n_primary]
+        seen = [w for w in where if w[0] < n_primary]
+        # None = a bare label whose sentence says nothing about hypotheses. It counts when
+        # the paper does state hypotheses, so that the labels are known to be in use.
+        here = [w for w in seen if w[3] or (w[3] is None and stated)]
         if not here:
-            continue                    # referenced only in a companion document
-        i, at, text = here[0]
+            unsure += [(w[0], w[2]) for w in seen]
+            continue                    # or referenced only in a companion document
+        i, at, text, _ = here[0]
         F.add("COH-HYP-01", "must", i, text,
               f"Hypothesis {hid} is referred to in the body but is stated nowhere",
               ("A reader cannot evaluate a claim of support for a hypothesis the paper "
@@ -1903,6 +2200,14 @@ def check_hypotheses(paras, F, context=None, tables=None):
               f"declares it as a hypothesis identifier",
               "Add it to the hypotheses table, or renumber the reference.",
               replace=None, at=at)
+    if unsure:
+        F.note(f"COH-HYP-01 could not tell whether {len(unsure)} label(s) name a hypothesis, "
+               f"so none was reported as unstated: "
+               + "; ".join(f"para {i} ({w[:40]!r})" for i, w in unsure[:6])
+               + ("; ..." if len(unsure) > 6 else ""))
+    if wide:
+        F.note(f"COH-HYP-01 did not expand {len(wide)} range(s) of more than {MAX_RANGE} "
+               f"hypotheses: " + "; ".join(f"para {i} ({w[:40]!r})" for i, w in wide[:6]))
     for hid, (p, at, text) in sorted(stated.items()):
         if p >= n_primary:
             continue                    # stated in a companion document
@@ -1917,8 +2222,9 @@ def check_hypotheses(paras, F, context=None, tables=None):
 
 
 # ------------------------------------------------------------- table / figure cross-refs
-def caption_number(kind, s):
-    """Is `s` the caption of `kind` N, rather than a sentence about it?
+def caption_label(kind, s):
+    """(letter prefix, number) if `s` is the caption of `kind` N, else None: is it a caption
+    rather than a sentence about it?
 
     Three accepted layouts, in decreasing order of certainty:
 
@@ -1938,7 +2244,7 @@ def caption_number(kind, s):
     """
     # A DASH BEFORE A NUMBER IS A RANGE, NOT A CAPTION SEPARATOR: a paragraph opening
     # "Table 26 - 32 shows a summary" refers to tables and does not caption Table 26.
-    if re.match(rf"^{kind}\s+\d+\s*[-–—]\s*\d", s):
+    if re.match(rf"^{kind}\s+[A-Z]{{0,2}}\d+\s*[-–—]\s*[A-Z]{{0,2}}\d", s):
         return None
     # A LIST OF TABLES IS AN INDEX, NOT A PAGE OF CAPTIONS. "Table 1. Descriptive
     # statistics ........ 12" matches the separator layout exactly, so a contents page
@@ -1952,14 +2258,20 @@ def caption_number(kind, s):
     if (re.search(r"(?:\.\s?){3,}|…", s)
             or re.search(r"(?:\t|[ ]{2,})\d{1,4}\s*$", s)):
         return None
-    m = re.match(rf"^{kind}\s+(\d+)\s*[:.\-]?\s*$", s) \
-        or re.match(rf"^{kind}\s+(\d+)\s*[:.\-]\s+\S", s)
+    m = re.match(rf"^{kind}\s+([A-Z]{{0,2}})(\d+)\s*[:.\-]?\s*$", s) \
+        or re.match(rf"^{kind}\s+([A-Z]{{0,2}})(\d+)\s*[:.\-]\s+\S", s)
     if m:
-        return int(m.group(1))
-    m = re.match(rf"^{kind}\s+(\d+)\s+[A-Z]", s)
+        return m.group(1), int(m.group(2))
+    m = re.match(rf"^{kind}\s+([A-Z]{{0,2}})(\d+)\s+[A-Z]", s)
     if m and len(s.split()) <= 20:
-        return int(m.group(1))
+        return m.group(1), int(m.group(2))
     return None
+
+
+def caption_number(kind, s):
+    """The number of a caption that carries no letter (`Table 3`), or None."""
+    lab = caption_label(kind, s)
+    return lab[1] if lab and not lab[0] else None
 
 
 # "of the original article", "in Rivera et al. (2006)", "reported by Smith (2019)": the
@@ -1968,50 +2280,106 @@ def caption_number(kind, s):
 ANOTHER_PAPER = re.compile(
     r"\bof the (?:original|target|source) (?:article|paper|study|studies)\b"
     r"|\bin the (?:original|target) (?:article|paper|study)\b"
-    r"|\b(?:their|his|her)\s+(?:Table|Figure)\b", re.I)
+    r"|\b(?:their|his|her|authors['’]|\w+['’]s)\s+(?:Table|Figure)\b", re.I)
+IN_A_WORK = re.compile(r"\s*,?\s*(?:of|in|from|by)\s+[A-Z][\w'’-]+(?:,?\s+(?:(?:and|&)\s+[A-Z][\w'’-]+|et\s+al\.?))?,?\s*\(?\s*(?:19|20)\d\d")
 
 
-def _refers_to_another_paper(paras, i, key):
-    """Does the sentence carrying this cross-reference attribute the exhibit elsewhere?"""
-    if not (0 <= i < len(paras)):
-        return False
-    t = normalise(paras[i])
-    kind, n = key
-    for m in re.finditer(rf"\b{kind}s?\s+{n}\b", t, re.I):
-        # The sentence around the reference: from the previous full stop to the next.
-        lo = max(t.rfind(". ", 0, m.start()) + 2, 0)
-        hi = t.find(". ", m.end())
-        sent = t[lo:hi if hi > 0 else len(t)]
-        # ATTRIBUTION, NOT THE PRESENCE OF A BRACKET. "Consistent with Cohen (1988),
-        # Table 2 shows medium-to-large effects." is about THIS paper's Table 2.
-        if ANOTHER_PAPER.search(sent):
-            return True
-        # A citation IMMEDIATELY AFTER the reference is attribution ("Table 4 (Rivera et
-        # al., 2006)"). Anywhere else it is just a sentence that happens to cite something.
-        tail = t[m.end():m.end() + 30].split(". ")[0]
-        if re.match(r"\s*(?:of|in|from)?\s*\(", tail) and CITATION.search(tail):
-            return True
-    return False
+def _refers_to_another_paper(t, start, end):
+    """Does the sentence carrying the cross-reference at [start, end) attribute the exhibit
+    elsewhere? The whole printed span is one reference, so `Tables 3 and 4 of the original
+    article` attributes both."""
+    # The sentence around the reference: from the previous full stop to the next.
+    lo = max(t.rfind(". ", 0, start) + 2, 0)
+    hi = t.find(". ", end)
+    # ATTRIBUTION, NOT THE PRESENCE OF A BRACKET. "Consistent with Cohen (1988),
+    # Table 2 shows medium-to-large effects." is about THIS paper's Table 2.
+    if ANOTHER_PAPER.search(t[lo:hi if hi > 0 else len(t)]):
+        return True
+    # A citation IMMEDIATELY AFTER the reference is attribution ("Table 4 (Rivera et
+    # al., 2006)"). Anywhere else it is just a sentence that happens to cite something.
+    if IN_A_WORK.match(t[end:end + 80]):   # `Figure 1 in Smith et al. (2020)`
+        return True
+    tail = t[end:end + 30].split(". ")[0]
+    return bool(re.match(r"\s*(?:of|in|from)?\s*\(", tail) and CITATION.search(tail))
 
 
-# A RANGE INSIDE A LONGER LIST IS STILL A RANGE: in `Tables 1 to 6 and 8` each `a to b`,
-# `a-b` or `a–b` pair expands on its own; every other number is itself.
-XREF_NUMBER = re.compile(r"(\d+)(?:\s*(?:to|-|–)\s*(\d+))?")
+# `Supplementary Table 3` AND `Table 3 in the supplement` POINT AT ANOTHER DOCUMENT'S
+# numbering, which this file cannot confirm or refute.
+SUPPLEMENT_BEFORE = re.compile(r"(?:\bsupplement\w*|\bsupporting|\bonline|\bappendix)\s+$", re.I)
+SUPPLEMENT_AFTER = re.compile(r"\s*,?\s*(?:in|of|from)\s+(?:the|our)\s+(?:online\s+)?"
+                              r"(?:supplement|appendi|supporting)", re.I)
 
 
-def _xref_numbers(span):
-    nums = []
-    for m in XREF_NUMBER.finditer(span):
-        a = int(m.group(1))
-        if m.group(2) is None:
-            nums.append(a)
-        else:
-            b = int(m.group(2))
-            nums.extend(range(min(a, b), max(a, b) + 1))
-    return nums
+def _may_be_another_papers(t, start, end):
+    """Is there any sign that the exhibit is somebody else's? Enough not to rewrite its number, not to call it theirs."""
+    return bool(CITATION.search(_sentence_around(t, start)) or
+                re.match(r"\s+(?:of|in|from)\s+the\s+(?!(?:main|present|current|manuscript|text|paper)\b)", t[end:end + 60]))
 
 
-def check_xrefs(paras, F, context=None):
+LABEL_TOKEN = re.compile(r"([A-Za-z]{1,2})?(\d+)")
+
+
+class Xref:
+    """One printed cross-reference: its span and the exhibits it names.
+
+    `items` is [(key, start, end, certain)] for the labels as printed and `inside` the keys a
+    range covers without printing them. CERTAIN means the text can only be naming that
+    exhibit. `Table 1, 2020 participants` cannot: the second number may open the next
+    clause, so it may satisfy a caption and never convicts for a missing one.
+    """
+
+    def __init__(self, para, t, m):
+        self.para, self.start, self.end = para, m.start(), m.end()
+        kind = "Table" if m.group(1).lower() == "table" else "Figure"
+        # `Fig. 3` is read as a reference; captions so abbreviated are not read as captions.
+        abbreviated = m.group(1).lower() == "fig"
+        base, span, after = m.start(3), m.group(3), t[m.end():]
+        self.elsewhere = _refers_to_another_paper(t, m.start(), m.end())
+        outside = bool(SUPPLEMENT_BEFORE.search(t[:m.start()]) or SUPPLEMENT_AFTER.match(after))
+        toks = list(LABEL_TOKEN.finditer(span))
+        seps = [span[x.end():y.start()].strip().lower() for x, y in zip(toks, toks[1:])]
+        # THE LAST NUMBER RUNS INTO A WORD, A PER CENT SIGN OR MORE DIGITS.
+        runs_on = re.match(r"\s+[A-Za-z]|\s*%|[.,]\d", after)
+        glued = re.match(r"[.,]\d", after)
+        loose = bool(len(toks) > 1 and runs_on
+                     and (seps[-1] == "," or (not m.group(2) and seps[-1] in ("and", "&"))
+                          or glued))
+        self.items, self.inside, self.wide = [], [], False
+        prev = None
+        for k, x in enumerate(toks):
+            prefix, n = (x.group(1) or "").upper(), int(x.group(2))
+            ranged = k > 0 and seps[k - 1] in ("to", "-", "–")
+            if ranged and not prefix and prev:
+                prefix = prev[1]                       # `Figures S1-3`
+            key = (kind, prefix, n)
+            sure = not (outside or abbreviated
+                        # `Table 3.1` is a chapter's numbering, which is not read here.
+                        or (glued and k == len(toks) - 1)
+                        or (loose and (k == len(toks) - 1 or (k > 0 and not m.group(2)))))
+            # NO EXHIBIT IS NUMBER 2020: after a comma it is a year or a count.
+            if k > 0 and not ranged and (n >= 1000 or x.group(2).startswith("0")):
+                prev = None
+                continue
+            self.items.append((key, base + x.start(), base + x.end(), sure))
+            if ranged and prev and prev[1] == prefix:
+                lo, hi = sorted((prev[2], n))
+                if hi - lo > MAX_RANGE:
+                    self.wide = True
+                    self.items = [(a, b, c, False) if a in (prev, key) else (a, b, c, d)
+                                  for a, b, c, d in self.items]
+                else:
+                    self.inside += [((kind, prefix, j), sure) for j in range(lo + 1, hi)]
+            prev = key
+
+    def keys(self):
+        return [(k, sure) for k, _s, _e, sure in self.items] + self.inside
+
+
+def _exhibit(key):
+    return f"{key[0]} {key[1]}{key[2]}"
+
+
+def check_xrefs(paras, F, context=None, parts=None):
     """Cross-references, resolved across the WHOLE SUBMISSION PACKAGE.
 
     A SUPPLEMENT'S FIGURES ARE REFERENCED FROM THE MAIN MANUSCRIPT. Checking one file in
@@ -2023,16 +2391,21 @@ def check_xrefs(paras, F, context=None):
     for RESOLUTION, while findings are only ever reported against the primary document.
     NUMBERING GAPS still come from the primary document alone: main and supplementary
     number their exhibits independently, so merging the two namespaces would invent gaps.
+
+    An exhibit's key is (kind, letter prefix, number); `Table S1` and `Table 1` are two.
+    `parts` names each paragraph's story: a running header that reads like a caption is
+    not one.
     """
     caps, refs, caps_ctx = {}, defaultdict(list), {}
+    repeated = set()
     nctx = normalised(context or [])
     # PASS ONE: what the companion documents caption themselves.
     for i, t in enumerate(nctx):
         s = t.strip()
         for kind in ("Table", "Figure"):
-            n = caption_number(kind, s)
-            if n is not None:
-                caps_ctx.setdefault((kind, n), i)
+            lab = caption_label(kind, s)
+            if lab is not None:
+                caps_ctx.setdefault((kind, *lab), i)
     # A CROSS-REFERENCE IS SEPARATED BY A SPACE, NEVER BY A TAB OR A LINE BREAK (see the
     # pattern's definition above).
     # PASS TWO: their references, but ONLY for numbers they do not caption themselves.
@@ -2044,46 +2417,77 @@ def check_xrefs(paras, F, context=None):
     # not caption can be pointing outward.
     for i, t in enumerate(nctx):
         for m in XREF_RE.finditer(t):
-            kind, span = m.group(1).capitalize(), m.group(2)
-            nums = _xref_numbers(span)
-            for n in nums:
-                if (kind, n) not in caps_ctx:
-                    refs[(kind, n)].append(-1)          # -1 = "in another document"
-    for i, t in enumerate(normalised(paras)):
+            for key, _sure in Xref(-1, t, m).keys():
+                if key not in caps_ctx:
+                    refs[key].append(None)              # None = "in another document"
+    npars, printed = normalised(paras), []
+    for i, t in enumerate(npars):
         s = t.strip()
+        in_body = parts is None or parts[i] == "word/document.xml"
+        own = None
         for kind in ("Table", "Figure"):
-            n = caption_number(kind, s)
-            if n is not None:
-                caps.setdefault((kind, n), i)
+            lab = caption_label(kind, s)
+            if lab is not None:
+                own = (kind, *lab)
+                if not in_body:
+                    continue
+                if own in caps:
+                    repeated.add(own)
+                caps.setdefault(own, i)
         # "Tables 12 and 13", "Tables 7, 8 and 9", "Tables 16 to 19" all reference EVERY
         # number in the run; matching only the first would report correctly-referenced
         # tables as unreferenced. Case-insensitive, because manuscripts write "please check
         # table 5" mid-sentence.
         for m in XREF_RE.finditer(t):
-            kind = m.group(1).capitalize()
-            span = m.group(2)
-            nums = _xref_numbers(span)
-            for n in nums:
-                if (kind, n) not in caps or caps[(kind, n)] != i:
-                    refs[(kind, n)].append(i)
+            if own is not None and not t[:m.start()].strip():
+                continue                                # the caption's own label
+            x = Xref(i, t, m)
+            printed.append(x)
+            for key, _sure in x.keys():
+                refs[key].append(x)
 
     for k in set(list(caps) + list(refs)):
-        F.ran("COH-XREF-01",
-              para=caps.get(k) if k in caps else (refs.get(k) or [None])[0])
+        first = next((x.para for x in refs.get(k, []) if x), None)
+        F.ran("COH-XREF-01", para=caps.get(k) if k in caps else first)
+    lettered = {(k[0], k[1]) for k in list(caps) + list(caps_ctx)}
+    unsure = []
     for k, where in sorted(refs.items()):
-        here = [w for w in where if w >= 0]
+        if k in caps or k in caps_ctx:
+            continue
         # A CITED PAPER'S EXHIBITS ARE NOT THIS PAPER'S. "from the means in Table 4 of the
         # original article (Rivera et al., 2006)" is not a reference to a missing exhibit,
         # and a replication cites the target article's table numbers constantly.
-        here = [w for w in here if not _refers_to_another_paper(paras, w, k)]
-        if k not in caps and k not in caps_ctx and here:
-            F.add("COH-XREF-01", "must", here[0], f"{k[0]} {k[1]}",
-                  f"{k[0]} {k[1]} is referred to in the text but has no caption",
-                  "A cross-reference to a non-existent exhibit is a dead end for the reader.",
-                  f"referred to at paragraph(s) {', '.join(str(w) for w in here[:6])}; "
-                  f"no caption line matches, in this document or in any companion "
-                  f"document supplied",
-                  "Add the exhibit, or correct the reference.", replace=None)
+        seen = [x for x in where if x and not x.elsewhere]
+        # A LETTERED EXHIBIT USUALLY LIVES IN THE SUPPLEMENT. Where no document read here
+        # captions any exhibit of that letter, the supplement was simply not supplied.
+        here = [x for x in seen if (k, True) in x.keys()
+                and (not k[1] or (k[0], k[1]) in lettered)]
+        if not here:
+            unsure += [(x.para, _exhibit(k)) for x in seen[:1]]
+            continue
+        at = here[0]
+        F.add("COH-XREF-01", "must", at.para, _exhibit(k),
+              f"{_exhibit(k)} is referred to in the text but has no caption",
+              "A cross-reference to a non-existent exhibit is a dead end for the reader.",
+              f"referred to at paragraph(s) "
+              f"{', '.join(str(w) for w in list(dict.fromkeys(x.para for x in here))[:6])}; "
+              f"no caption line matches, in this document or in any companion "
+              f"document supplied",
+              "Add the exhibit, or correct the reference.",
+              # ANCHORED ON THE TEXT AS PRINTED: `Tables 3 and 9` contains no `Table 9`.
+              find=paras[at.para][at.start:at.end], replace=None, at=at.start)
+    if unsure:
+        F.note(f"COH-XREF-01 could not decide whether {len(unsure)} exhibit(s) named in the "
+               f"text exist: the reference points at a supplement that was not supplied, or "
+               f"its number may not be an exhibit's: "
+               + "; ".join(f"{w} (para {i})" for i, w in unsure[:8])
+               + ("; ..." if len(unsure) > 8 else ""))
+    wide = [x for x in printed if x.wide]
+    if wide:
+        F.note(f"COH-XREF-01 did not expand {len(wide)} range(s) of more than {MAX_RANGE} "
+               f"exhibits, so the numbers inside them were not checked: "
+               + "; ".join(f"para {x.para} ({paras[x.para][x.start:x.end][:40]!r})"
+                           for x in wide[:6]))
     # A SYSTEMIC PATTERN IS ONE FINDING, NOT NINETY. A supplement may lay out dozens of
     # captioned figures (study materials) that the main manuscript points at collectively.
     # Reported per exhibit that buries the real defects; reported once it is a navigability
@@ -2092,18 +2496,18 @@ def check_xrefs(paras, F, context=None):
     unref = defaultdict(list)
     for k, where in sorted(caps.items()):
         if k not in refs:
-            unref[k[0]].append((k[1], where))
-    for kind, items in sorted(unref.items()):
+            unref[k[:2]].append((k[2], where))
+    for (kind, prefix), items in sorted(unref.items()):
         if len(items) < UNREF_CLASS:
             continue
-        nums = ", ".join(str(n) for n, _ in items[:20]) + ("…" if len(items) > 20 else "")
+        nums = ", ".join(f"{prefix}{n}" for n, _ in items[:20]) + ("…" if len(items) > 20 else "")
         # ONLY ONE OF THE TWO REMEDIES IS WRITABLE, so this is a correction: referencing
         # each exhibit where discussed needs placements the document does not determine;
         # one sentence saying they are laid out in order can be written from the captions.
         first_para = items[0][1]
         lo, hi = min(n for n, _ in items), max(n for n, _ in items)
-        head = paras[first_para][:120]
-        F.add("COH-XREF-01", "should", first_para, f"{kind} {items[0][0]}",
+        head = docxtext.cut_at_word(paras[first_para], 120)
+        F.add("COH-XREF-01", "should", first_para, f"{kind} {prefix}{items[0][0]}",
               f"{len(items)} captioned {kind.lower()}s are never referred to in the text",
               "An exhibit no text points at cannot be navigated to. At this scale it is "
               "one structural observation about the document, not one defect per exhibit: "
@@ -2119,25 +2523,29 @@ def check_xrefs(paras, F, context=None):
               "offered as a second tracked change.",
               find=head, at=0,
               block={"op": "insert", "after": head,
+                     "occurrence": docxtext.occurrence_of(paras, first_para, head, 0),
                      "content": [{"type": "paragraph",
-                                  "text": f"{kind}s {lo} to {hi} are presented in order "
+                                  "text": f"{kind}s {prefix}{lo} to {prefix}{hi} are presented in order "
                                           f"and are referred to collectively rather than "
                                           f"individually."}]},
               source="document", source_ref=f"{F.document}:para {first_para}",
-              source_quote=head)
+              source_quote=head,
+              derivation=f"{prefix}{lo} and {prefix}{hi} are the lowest and highest numbers "
+                         f"on this document's {kind.lower()} captions")
     for k, where in sorted(caps.items()):
-        if k not in refs and len(unref[k[0]]) < UNREF_CLASS:
+        if k not in refs and len(unref[k[:2]]) < UNREF_CLASS:
             # OFFER EVERY OPTION: the reference goes at the end of the nearest body
             # paragraph BEFORE the caption, which is where a reader meets the exhibit, and
             # the removal is a tracked deletion of the caption.
             prev = next((j for j in range(where - 1, -1, -1)
                          if len(paras[j].strip()) > 60
-                         and caption_number("Table", paras[j]) is None
-                         and caption_number("Figure", paras[j]) is None), None)
-            gid = f"COH-XREF-01:{k[0]}-{k[1]}"
+                         and caption_label("Table", paras[j]) is None
+                         and caption_label("Figure", paras[j]) is None), None)
+            label = _exhibit(k)
+            gid = f"COH-XREF-01:{k[0]}-{k[1]}{k[2]}"
             common = dict(check="COH-XREF-01", severity="should", para=where,
-                          text=f"{k[0]} {k[1]}",
-                          what=f"{k[0]} {k[1]} has a caption but is never referred to in "
+                          text=f"{label}",
+                          what=f"{label} has a caption but is never referred to in "
                                f"the text",
                           why="An exhibit the text never points at is either redundant or "
                               "the reference was lost in editing. A reader has no route "
@@ -2162,60 +2570,109 @@ def check_xrefs(paras, F, context=None):
                 F.add(option=f"keep it and point at it: add a cross-reference to the "
                              f"paragraph before the caption",
                       find=cut, at=len(tail) - len(cut),
-                      replace=f"{cut.rstrip('.')} (see {k[0]} {k[1]}).",
+                      replace=f"{cut.rstrip('.')} (see {label}).",
                       # THE EXHIBIT'S NUMBER IS THE ONLY VALUE THIS INSERTS, and it comes
                       # from the caption this finding is about — not from the sentence it
                       # is inserted into, which is why `provenance.problems` cannot find
                       # it there and is right to ask.
-                      derivation=f"the only value inserted is {k[1]}, the number on the "
+                      derivation=f"the only value inserted is {k[1]}{k[2]}, the number on the "
                                  f"caption at paragraph {where}; nothing else in the "
                                  f"sentence changes",
                       **{key: v for key, v in common.items()
                          if key not in ("para", "text", "source_ref")},
                       para=prev, text=cut,
                       source_ref=f"{F.document}:para {prev}", source_quote=cut)
-            F.add(option=f"remove it: {k[0]} {k[1]} is not discussed anywhere",
-                  find=paras[where][:120], at=0,
-                  block={"op": "delete", "anchor": paras[where][:120]},
-                  source_quote=paras[where][:120], **common)
-    for kind in ("Table", "Figure"):
-        nums = sorted(n for (k, n) in caps if k == kind)
-        if not nums:
+            F.add(option=f"remove it: {label} is not discussed anywhere",
+                  find=docxtext.cut_at_word(paras[where], 120), at=0,
+                  # WHICH MATCH: the caption's words can also occur earlier, and a block
+                  # edit with no `occurrence` strikes the first paragraph holding them.
+                  block={"op": "delete", "anchor": docxtext.cut_at_word(paras[where], 120),
+                         "occurrence": docxtext.occurrence_of(
+                             paras, where, docxtext.cut_at_word(paras[where], 120), 0)},
+                  source_quote=docxtext.cut_at_word(paras[where], 120), **common)
+    for kind, prefix in sorted({k[:2] for k in caps}):
+        nums = sorted(n for (k, p, n) in caps if (k, p) == (kind, prefix))
+        missing = nums[-1] - nums[0] + 1 - len(nums)
+        if missing <= 0:
             continue
-        gaps = [n for n in range(min(nums), max(nums)) if n not in nums]
-        if gaps:
-            # ANCHOR ON REAL TEXT. "Table numbering" is a description, not a string
-            # that occurs in the document, so an edit anchored to it can never apply --
-            # and redline.py reported it as UNAPPLIED, which is how this was caught.
-            # Anchor to the caption of the table AFTER the gap, where the renumbering
-            # has to start.
-            after = min((n for n in nums if n > max(gaps)), default=nums[-1])
-            # THE RENUMBERING IS DETERMINATE: each exhibit after a gap moves down by the
-            # number of gaps below it, and `all: true` carries every in-text
-            # cross-reference with the caption so the two cannot drift apart.
-            #
-            # ONE EDIT PER EXHIBIT, LOWEST FIRST, so no rename lands on a number still in
-            # use. A target inside the gap is free by definition.
-            for n in sorted(x for x in nums if x > min(gaps)):
-                shift = len([g for g in gaps if g < n])
-                if not shift:
-                    continue
-                F.add("COH-XREF-01", "should", caps[(kind, n)], f"{kind} {n}",
-                      f"{kind} numbering skips {', '.join(str(g) for g in gaps)}",
-                      "A gap means an exhibit was deleted without renumbering, so every "
-                      "later cross-reference may point at the wrong one.",
-                      f"captions present: {', '.join(str(x) for x in nums)}; "
-                      f"{kind} {n} moves down {shift} to close the gap, and every in-text "
-                      f"reference to it moves with it",
-                      f"Accept the renumbering. Every occurrence of “{kind} {n}” in this "
-                      f"document changes together — the caption and each cross-reference "
-                      f"— so accepting some and rejecting others would recreate the "
-                      f"mismatch this fixes.",
-                      find=f"{kind} {n}", replace=f"{kind} {n - shift}", all=True,
-                      source="document", source_ref=f"{F.document}:para {caps[(kind, n)]}",
-                      source_quote=f"{kind} {n}",
-                      derivation=f"{n - shift} is {n} less the {shift} missing number(s) "
-                                 f"below it ({', '.join(str(g) for g in gaps if g < n)})")
+        if missing > MAX_RANGE:
+            F.note(f"COH-XREF-01 did not check the {kind.lower()} numbering for gaps: the "
+                   f"captions run from {prefix}{nums[0]} to {prefix}{nums[-1]}, which is not "
+                   f"one numbered series.")
+            continue
+        gaps = [n for n in range(nums[0], nums[-1]) if n not in nums]
+        skipped = ", ".join(f"{prefix}{g}" for g in gaps)
+        common = dict(
+            check="COH-XREF-01", severity="should",
+            what=f"{kind} numbering skips {skipped}",
+            why="A gap means an exhibit was deleted without renumbering, so every "
+                "later cross-reference may point at the wrong one.")
+        present = ", ".join(f"{prefix}{x}" for x in nums)
+        twice = sorted(k for k in repeated if k[:2] == (kind, prefix))
+        if twice:
+            # A NUMBER USED TWICE BESIDE A GAP: 1, 1, 3 is most likely 1, 2, 3 with one
+            # caption mistyped, and closing the gap would move the right one.
+            k = min(k for k in caps if k[:2] == (kind, prefix) and k[2] > gaps[0])
+            F.add(**common, para=caps[k], text=_exhibit(k),
+                  evidence=f"captions present: {present}; {_exhibit(twice[0])} is captioned "
+                           f"more than once, so the missing number may belong to one of "
+                           f"those captions and no renumbering is proposed",
+                  verify="Settle the repeated number first, then close any gap that is left.")
+            continue
+        # THE RENUMBERING IS DETERMINATE: each exhibit after a gap moves down by the
+        # number of gaps below it.
+        #
+        # ONE EDIT PER PLACE, NEVER `all: true`. That edit is a plain substring
+        # replacement: it turns `Table 30` into `Table 20` while renaming Table 3, misses
+        # the 5 of `Tables 1, 2 and 5`, and would renumber another paper's Table 5. Every
+        # place is therefore rewritten from the numbers read there, all at once.
+        new = {(kind, prefix, n): n - len([g for g in gaps if g < n]) for n in nums}
+        moved = {k: v for k, v in new.items() if v != k[2]}
+        places = []
+        for k in sorted(moved):
+            i = caps[k]
+            m = re.match(rf"\s*({kind}\s+)([A-Z]{{0,2}})(\d+)", npars[i])
+            places.append((i, m.start(1), m.end(), [(k, m.start(3), m.end(3))], "caption"))
+        left = []
+        for x in printed:
+            hit = [(k, s_ + len(re.match(r"[A-Za-z]*", npars[x.para][s_:e_]).group(0)), e_, sure)
+                   for k, s_, e_, sure in x.items if k in moved]
+            if not hit:
+                continue
+            # A SENTENCE THAT NAMES ANOTHER PAPER'S EXHIBITS may name this paper's too, so
+            # its references are handed over by name rather than rewritten.
+            if (not x.elsewhere and all(sure for *_x, sure in hit)
+                    and not _may_be_another_papers(npars[x.para], x.start, x.end)):
+                places.append((x.para, x.start, x.end, [h[:3] for h in hit], "reference"))
+            else:
+                left.append(x)
+        for i, start, end, hits, role in places:
+            raw, out, cur = paras[i], [], start
+            for k, s_, e_ in hits:
+                out += [raw[cur:s_], str(moved[k])]
+                cur = e_
+            out.append(raw[cur:end])
+            moves = "; ".join(f"{_exhibit(k)} moves down {k[2] - moved[k]} to "
+                              f"{prefix}{moved[k]}" for k, _s, _e in hits)
+            F.add(**common, para=i, text=raw[start:end],
+                  evidence=f"captions present: {present}; {moves}",
+                  verify=f"Accept the whole renumbering or none of it: this {role} is one of "
+                         f"{len(places)} places that change together, and accepting only "
+                         f"some would recreate the mismatch this fixes.",
+                  find=raw[start:end], replace="".join(out), at=start,
+                  source="document", source_ref=f"{F.document}:para {i}",
+                  source_quote=raw[start:end],
+                  derivation="; ".join(
+                      f"{moved[k]} is {k[2]} less the {k[2] - moved[k]} missing number(s) "
+                      f"below it ({', '.join(str(g) for g in gaps if g < k[2])})"
+                      for k, _s, _e in hits))
+        if left:
+            F.note(f"COH-XREF-01 left {len(left)} reference(s) out of the proposed "
+                   f"{kind.lower()} renumbering because their wording is ambiguous or their "
+                   f"sentence names another paper's exhibits; check them by hand if you accept "
+                   f"it: "
+                   + "; ".join(f"para {x.para} ({paras[x.para][x.start:x.end][:40]!r})"
+                               for x in left[:6]))
 
 
 # -------------------------------------------------------------- abstract vs body
@@ -2239,7 +2696,25 @@ ABSTRACT_HARD_END = re.compile(rf"^(?:\d+\.?\s*)?(?:{_HARD_END})$")
 # The labels a STRUCTURED abstract carries, which are also body headings — which is
 # exactly why they cannot end an abstract on their own.
 ABSTRACT_LABEL = re.compile(rf"^(?:\d+\.?\s*)?(?:{_LABEL})$")
-NUMERAL = re.compile(r"-?\d*\.\d+|-?\d+")
+NUMERAL = re.compile(rf"-?{_THOUSANDS}(?![\d,])|-?\d*\.\d+(?:[eE][-+]?\d+)?|-?\d+")
+# THE NAME A NUMBER CARRIES, when one is printed right before it: `p = .35`, `r(38) = .35`.
+# A body number with no name (a table cell, "a correlation of .35") may be any statistic.
+NAMED = re.compile(r"((?:(?<![^\W\d_])[dgr]_[a-zA-Z]{1,4}|[^\W\d_]+)(?:\s*2\s*p?|\s*p\s*2)?)[\s*]*(?:[(\[][^()\[\]]{0,30}[)\]]\s*)?"
+                   r"(?:<=|>=|[<>=≤≥≈])\s*$")
+
+
+def _family(name):
+    """One key per statistic however it is written: every zero-bounded effect size is one."""
+    name = re.sub(r"\s", "", name)
+    if re.fullmatch(BOUNDED_ES, name, re.I) or name.lower() in ("eta", "η", "ηp", "etap"):
+        return "bounded"
+    if name.lower().endswith("squared"):
+        return "bounded"
+    if re.fullmatch(r"(?:d|g)(?:_\w+|[a-z]{0,2})", name):
+        return "d"   # d, dz, d_av and Hedges' g print one effect in close variants
+    if name in ("ρ", "rho", "rs"):
+        return "r"
+    return name[:1] if name[:1] in "rFt" and (len(name) <= 3 or "_" in name) else name
 
 
 def _heading(t):
@@ -2266,7 +2741,10 @@ def check_abstract(paras, F, context=None):
 
     SCOPE, STATED HONESTLY: this compares the values printed after `r`, `F`, `t`, `d` and
     the bounded effect-size family (see STAT below). p values, sample sizes, percentages
-    and interval bounds in the Abstract are NOT checked, and the run says so.
+    and interval bounds in the Abstract are NOT checked, and the run says so with a count.
+
+    A VALUE IS CLEARED BY THE SAME STATISTIC, NOT BY ANY EQUAL NUMBER: `r = .35` is not
+    restated by `p = .35`, nor by a number in the reference list.
     """
     npars = normalised(paras)
     start = next((i for i, t in enumerate(npars) if _heading(t) == "abstract"), None)
@@ -2294,7 +2772,7 @@ def check_abstract(paras, F, context=None):
         # The first heading that could end the abstract is one a structured abstract
         # carries itself, and a heading only a body section carries follows it. Read the
         # abstract to the latter, and say so: this is a judgment, not a measurement.
-        F.note(f"paragraph {start} appears to open a STRUCTURED abstract: its own section "
+        F.remark(f"paragraph {start} appears to open a STRUCTURED abstract: its own section "
                f"labels ({', '.join(_heading(npars[i]) for i in ends if i < hard[0])}) "
                f"were skipped and the Abstract was read to paragraph {hard[0]}. Cut at "
                f"the first label instead, the rest of the abstract would have become the "
@@ -2325,10 +2803,21 @@ def check_abstract(paras, F, context=None):
     # THE CORPUS IS NORMALISED, BECAUSE THE VALUES ARE. An Abstract printing a U+2212 MINUS
     # is extracted as ASCII and must be searched for in a body normalised the same way, or
     # it never matches its own restatement.
-    body = " ".join(list(npars[end:]) + normalised(list(context or [])))
-    body_values = [(val(x), dec(x)) for x in NUMERAL.findall(body)]
+    def without_references(ps):
+        lo, hi = sections.sections(ps).get("references", (0, 0))
+        return ps[:lo] + ps[hi:]
 
-    def best_match(s):
+    body_values = []
+    refs_lo, refs_hi = sections.sections(npars).get("references", (0, 0))
+    corpus = [t for i, t in enumerate(npars) if i >= end and not refs_lo <= i < refs_hi]
+    corpus += without_references(normalised(list(context or [])))
+    for t in corpus:
+        for x in NUMERAL.finditer(t):
+            name = NAMED.search(t[max(0, x.start() - 60):x.start()])
+            body_values.append((val(x.group(0)), dec(x.group(0)),
+                                _family(name.group(1)) if name else None))
+
+    def best_match(s, family=None):
         """The finest precision at which some body value equals this printed one.
 
         NUMBERS, NOT STRINGS. "0.28" in the Abstract and ".28" in a table are the same
@@ -2343,11 +2832,15 @@ def check_abstract(paras, F, context=None):
         near any integer would "match". A body integer may satisfy an Abstract integer,
         and nothing else.
 
-        Returns (decimals matched at, the body value that matched), or (None, None).
+        With `family`, a body number printed under ANOTHER statistic's name is passed over.
+
+        Returns (decimals matched at, the body value that matched, an equal whole number).
         """
         va, da = val(s), dec(s)
         best, best_v, integer_v = None, None, None
-        for vb, db in body_values:
+        for vb, db, name in body_values:
+            if family and name and name != family:
+                continue
             if db == 0 and da > 0:
                 # AN INTEGER IS RECORDED SEPARATELY, NOT DISCARDED, so `d = 4.0` in the
                 # Abstract, printed `d = 4` in the body, is not reported as absent. An
@@ -2365,9 +2858,14 @@ def check_abstract(paras, F, context=None):
 
     # A LEFT BOUNDARY ON THE SINGLE-LETTER ALTERNATIVES: without it "power = .96" matches
     # at the `r` of *power* and a must finding lands mid-word on a correct sentence.
-    STAT = re.compile(rf"(?:{BOUNDED_ES}|(?<![A-Za-z])(?:r|F|t|d))\s*(?:\(\s*[\d,\s]+\))?"
-                      rf"\s*=\s*(-?\.?\d*\.?\d+)")
+    STAT = re.compile(rf"(?P<name>{BOUNDED_ES}|(?<![A-Za-z])(?:r|F|t|d))\s*"
+                      rf"(?:[(\[]\s*[\d.,\s]+[)\]])?\s*=\s*(?P<v>-?{_NUM}){_END}")
+    others = 0
     for i in range(start, end):
+        taken = [m.span() for m in STAT.finditer(npars[i])]
+        others += sum(1 for x in NUMERAL.finditer(npars[i])
+                      if not any(lo <= x.start() < hi for lo, hi in taken)
+                      and not re.search(r"[A-Za-z]$", npars[i][:x.start()]))
         for m in STAT.finditer(npars[i]):
             # A value the Abstract explicitly attributes to the ORIGINAL study ("original:"
             # versus "replication:") is not expected to recur in this paper's Results.
@@ -2375,9 +2873,23 @@ def check_abstract(paras, F, context=None):
             if "original:" in head and "replication:" not in head.split("original:")[-1]:
                 continue
             F.ran("COH-ABSTRACT-01", para=i)
-            v = m.group(1)
-            matched, matched_v, integer_v = best_match(v)
+            v = m["v"]
+            matched, matched_v, integer_v = best_match(v, _family(m["name"]))
             if matched is not None and matched >= dec(v):
+                continue
+            if matched is None and integer_v is None and best_match(v)[0] is not None:
+                # THE NUMBER IS THERE UNDER ANOTHER NAME. Either the Abstract names the
+                # wrong statistic or this one was never reported; the text does not say.
+                F.add("COH-ABSTRACT-01", "flag", i, paras[i][m.start():m.end()],
+                      "the body reports this value only as a different statistic",
+                      ("The Abstract and the body print the same number under different "
+                       "names. One of the two is mislabelled, or the Abstract's result is "
+                       "missing from the body and the match is a coincidence."),
+                      f"{v!r} occurs after the Abstract only beside another statistic's "
+                      f"symbol, never beside {m['name']!r}",
+                      "Check which statistic this number is, and name it the same way in "
+                      "both places.",
+                      replace=None, at=m.start())
                 continue
             if matched is None and integer_v is not None:
                 # The body prints the same number without the Abstract's decimals. That is
@@ -2423,6 +2935,12 @@ def check_abstract(paras, F, context=None):
                   replace=None, at=m.start())
 
 
+    if others:
+        F.note(f"COH-ABSTRACT-01 compares only r, F, t, d and zero-bounded effect sizes: "
+               f"{others} other number(s) in the Abstract (such as p values, sample sizes, "
+               f"percentages and interval bounds) were not compared with the body.")
+
+
 # ---------------------------------------------------------------------- causal language
 # `results in` IS A VERB PHRASE, AND `the results in Table 24` IS NOT IT. A check
 # reporting candidates for adjudication lives or dies on the noise ratio. Requiring that
@@ -2455,7 +2973,7 @@ def check_causal(paras, F, correlational_hint):
                "WHOLE document. A causal verb inside a cited paper's title is not a claim "
                "this manuscript makes, and any such candidate below is one of those.")
     else:
-        F.note(f"COH-CAUSAL-01 stopped at the 'References' heading (paragraph {refs}): "
+        F.remark(f"COH-CAUSAL-01 stopped at the 'References' heading (paragraph {refs}): "
                f"{len(npars) - refs} paragraph(s) of reference entries were not swept, "
                f"because a causal verb in somebody else's title is not this manuscript's "
                f"claim.")
@@ -2511,7 +3029,9 @@ def main():
                          "referenced; every one is referenced from the main manuscript.")
     ap.add_argument("--json")
     ap.add_argument("--emit-edits", help="write an edits.yaml for redline.py")
-    ap.add_argument("--alpha", type=float, default=.05)
+    ap.add_argument("--alpha", type=float, default=None,
+                    help="the significance level the paper uses. Default: what the document "
+                         "itself states, or .05 when it states none.")
     ap.add_argument("--causal", action="store_true",
                     help="run the causal-language sweep (reports candidates for "
                          "adjudication; off by default because it is not a defect list)")
@@ -2570,16 +3090,17 @@ def main():
         F.note(f"COH-CILEVEL-01: this document's tables could not be read ({exc}), so no "
                f"confidence level printed as a column header was checked. That is an "
                f"unchecked column, not a clean one.")
+    alphas = (a.alpha,) if a.alpha is not None else stated_alphas(normalised(paras))
     if wanted("COH-PVAL-01"):
-        check_pvalues(paras, F, a.alpha)
+        check_pvalues(paras, F, alphas)
     if wanted("COH-DF-01"):
         check_df_vs_n(paras, F, parts)
     if wanted("COH-CILEVEL-01"):
-        check_ci_level(paras, F, parts, tables)
+        check_ci_level(paras, F, parts, tables, alphas)
     if wanted("COH-HYP-01"):
         check_hypotheses(paras, F, context, tables)
     if wanted("COH-XREF-01"):
-        check_xrefs(paras, F, context)
+        check_xrefs(paras, F, context, parts)
     if wanted("COH-ABSTRACT-01"):
         check_abstract(paras, F, context)
     if wanted("COH-CAUSAL-01"):
@@ -2619,6 +3140,10 @@ def main():
         print(f"\nLIMITS OF THIS RUN ({len(F.notes)}):")
         for n in F.notes:
             print(f"  ! {n}")
+    if F.remarks:
+        print(f"\nNOTES ({len(F.remarks)}):")
+        for n in F.remarks:
+            print(f"  - {n}")
 
     for r in F.rows:
         print(f"\n[{r['severity'].upper():<6}] {r['check']}  para {r['para']}")
@@ -2636,7 +3161,10 @@ def main():
         edits, unanchored, seen_ids = [], [], set()
         place = docxtext.Anchors(paras)
         for n, r in enumerate(F.rows, 1):
+            wanted_find = r["find"]
             anchor, why_not = place.fields(r)
+            if r["find"] != wanted_find:
+                r["format"] = None      # a moved comment may not restyle where it landed
             if anchor is None:
                 unanchored.append((r["check"], r["para"],
                                    f'{(r["find"] or "")[:50]} — {why_not}'))
@@ -2671,7 +3199,7 @@ def main():
             edits.append(e)
         # A group that lost a member on the way stops being a choice, together.
         for g in provenance.close_broken_choices(edits):
-            F.note(f"`choice` group {g} lost a member before it could be shipped, "
+            F.remark(f"`choice` group {g} lost a member before it could be shipped, "
                    f"so its remaining repair travels alone rather than as a choice.")
         os.makedirs(os.path.dirname(a.emit_edits) or ".", exist_ok=True)
         with open(a.emit_edits, "w", encoding="utf-8") as f:
@@ -2695,7 +3223,7 @@ def main():
                    "candidates": dict(F.checked),
                    # WHERE, not only how many: the coverage report reads this.
                    "examined_paras": F.examined.payload(),
-                   "limits": F.notes, "findings": F.rows},
+                   "limits": F.notes, "notes": F.remarks, "findings": F.rows},
                   open(a.json, "w", encoding="utf-8"), indent=1)
         print(f"\n-> {a.json}")
 

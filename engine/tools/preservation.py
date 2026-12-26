@@ -20,6 +20,15 @@ WHAT IS COMPARED
     references, the notes themselves, embedded objects, hyperlinks, bookmarks, comments
     (BY ID, not by count), and the media files in the package.
 
+    And THE WHOLE STRUCTURE, in document order (`structure`): with this tool's own revisions
+    and comments taken back out, every paragraph and run property, link, bookmark, field,
+    note reference, picture and table must be what the source has, in the same place. A
+    count cannot see two links that exchanged their addresses, or text set to hidden.
+    Every other part of the file (styles, numbering, settings, pictures) must be unchanged.
+
+    NOT compared: rsid attributes and spelling marks, which Word rewrites on every save,
+    and the order of the properties inside one property element.
+
 WHAT IS ALLOWED TO CHANGE
     `w:ins`, `w:del` and comment COUNT may only go UP. Text may be marked deleted by a
     tracked change, because that is a proposal the author can reject -- it is not a
@@ -28,7 +37,7 @@ WHAT IS ALLOWED TO CHANGE
 Usage:
     python preservation.py SOURCE.docx OUTPUT.docx        # exits non-zero on any loss
 """
-import argparse, sys, zipfile
+import argparse, hashlib, posixpath, sys
 from collections import Counter
 
 from lxml import etree
@@ -37,11 +46,15 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):   # a stream that cannot be reconfigured
     pass
+import docxtext                                                    # noqa: E402
+
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 #: THE SAME RENDERING `docxtext.SEPARATORS` GIVES, spelled out rather than imported: this
 #: module is the gate on the compositor, and a gate that shares a constant with the thing it
 #: checks fails in the same direction when that constant is wrong. The values must agree;
-#: they are declared twice on purpose.
+#: they are declared twice on purpose. A symbol or a non-breaking hyphen that is read wrongly
+#: is caught by `structure`, which compares the elements themselves.
 SEPARATORS = {f"{W}br": "\n", f"{W}cr": "\n", f"{W}tab": "\t"}
 
 # Element types that represent something the AUTHOR put in the document. Losing one is
@@ -76,7 +89,9 @@ PRESERVE = [
 # flattening it gives `R2`, a different quantity, with identical text and identical element
 # counts. APA italicises statistical symbols and not their values, so losing the italic on
 # `M` changes what the sentence asserts too.
-FORMAT = ("b", "i", "u", "strike", "vertAlign", "smallCaps", "caps", "rStyle")
+OFF = ("0", "false", "off", "none")
+FORMAT = ("b", "i", "u", "strike", "vertAlign", "smallCaps", "caps", "rStyle", "vanish",
+          "color", "sz", "highlight")
 
 
 def _parts(z):
@@ -114,7 +129,7 @@ def rejected_text(root):
                 if any(a.tag == f"{W}ins" for a in node.iterancestors()):   # inserted text
                     continue
                 got.append(node.text or "")
-            elif node.tag in SEPARATORS:
+            elif docxtext.char_of(node) is not None:
                 # A LINE BREAK AND A TAB ARE CONTENT. Reading only `w:t` and `w:delText`
                 # would let a duplicated or lost `w:br` or `w:tab` leave the rejected text
                 # identical and pass this gate. An author who opens the review copy sees
@@ -122,7 +137,8 @@ def rejected_text(root):
                 # has to see them too.
                 if any(a.tag == f"{W}ins" for a in node.iterancestors()):
                     continue
-                got.append(SEPARATORS[node.tag])
+                if node.tag not in SEPARATORS or node.getparent().tag == f"{W}r":
+                    got.append(SEPARATORS.get(node.tag) or docxtext.char_of(node))
             elif node.tag == f"{W}delText":
                 # TEXT DELETED INSIDE AN INSERTION WAS NEVER IN THE SOURCE. When
                 # `6-consolidate` deletes a table another layer had inserted into, the run
@@ -209,7 +225,7 @@ def _formatting(root):
                 if el is None:
                     continue
                 val = el.get(f"{W}val")
-                if val in ("0", "false", "none"):
+                if val in OFF:
                     continue
                 seen.add(f"{tag}={val}" if val else tag)
             for key in seen:
@@ -248,7 +264,7 @@ def _format_sequence(root):
             if el is None:
                 continue
             val = el.get(f"{W}val")
-            if val in ("0", "false", "none") or (name == "vertAlign" and val == "baseline"):
+            if val in OFF or (name == "vertAlign" and val == "baseline"):
                 continue
             fmt.add(f"{name}={val}" if val else name)
         fmt = frozenset(fmt)
@@ -275,8 +291,8 @@ def _relationships(z, unreadable=None):
         if not n.endswith(".rels"):
             continue
         try:
-            root = etree.fromstring(z.read(n))
-        except etree.XMLSyntaxError as exc:
+            root = docxtext.read_part(z, n)
+        except (etree.XMLSyntaxError, docxtext.DocxRefused) as exc:
             if unreadable is not None:
                 unreadable.append(f"{n} (relationships): {exc}")
             continue
@@ -285,19 +301,239 @@ def _relationships(z, unreadable=None):
     return out
 
 
-def census(path):
-    """Counts of every preserved element type, plus comment ids and media files."""
-    z = zipfile.ZipFile(path)
+# ------------------------------------------------- the structure, with our revisions undone
+#: Written by Word on its own account, and rewritten whenever the file is saved.
+_NOISE = {f"{W}proofErr", f"{W}lastRenderedPageBreak"}
+#: What a `w:pPrChange` or `w:sectPrChange` does not record, so it stays as it stands.
+_UNRECORDED = {f"{W}pPr": {f"{W}rPr", f"{W}sectPr"},
+               f"{W}sectPr": {f"{W}headerReference", f"{W}footerReference"}}
+
+
+def _revision_key(el):
+    # THE TEXT IS PART OF THE KEY: ids are only unique within one file, so another program's
+    # revision may carry the same id, author and date as one of ours.
+    return (el.tag, el.get(f"{W}id"), el.get(f"{W}author"), el.get(f"{W}date"),
+            "".join(t.text or "" for t in el.iter(f"{W}t", f"{W}delText")))
+
+
+def _is_revision(el):
+    return isinstance(el.tag, str) and el.tag.startswith(W) and (
+        el.tag[len(W):] in ("ins", "del", "moveFrom", "moveTo") or el.tag.endswith("Change"))
+
+
+def revisions(root):
+    """The revisions a part holds, so that a copy's own ones can be told from the authors'."""
+    return {_revision_key(e) for e in root.iter() if _is_revision(e)}
+
+
+def _targets(z, part, unreadable):
+    """{relationship id: what it points at} for one part; a picture is its content."""
+    d, b = posixpath.split(part)
+    name = posixpath.join(d, "_rels", b + ".rels")
+    out = {}
+    if name not in z.namelist():
+        return out
+    try:
+        root = docxtext.read_part(z, name)
+    except (etree.XMLSyntaxError, docxtext.DocxRefused):
+        return out                                       # `_relationships` reports it
+    names = set(z.namelist())
+    for e in root:
+        target = e.get("Target") or ""
+        if e.get("TargetMode") != "External":
+            full = (target.lstrip("/") if target.startswith("/")
+                    else posixpath.normpath(posixpath.join(d, target)))
+            if full.startswith(("word/media/", "word/embeddings/")) and full in names:
+                target += " " + _digest(z, full)[:12]
+        out[e.get("Id")] = (posixpath.basename(e.get("Type") or ""), target)
+    return out
+
+
+def structure(root, targets, known, comments):
+    """The part as a list of facts in reading order, with our own revisions taken back out.
+
+    `known` holds the source's revisions and `comments` its comment ids: whatever is not in
+    them was added by this tool. An insertion of ours is left out, a deletion of ours is
+    text again, and a recorded property change gives back the old properties. The authors'
+    own open revisions stay in, as revisions, so a loss inside one is seen as well.
+    """
+    ours = lambda e: _is_revision(e) and _revision_key(e) not in known       # noqa: E731
+    out = []
+
+    def attrs(el):
+        got = []
+        for k, v in el.attrib.items():
+            local = k.rsplit("}", 1)[-1]
+            if local.startswith("rsid") or k.startswith("{http://www.w3.org/XML"):
+                continue
+            got.append((local, targets.get(v, ("missing relationship", v)) if k.startswith(R)
+                        else v))
+        return tuple(sorted(got, key=repr))
+
+    def canon(el):
+        """A property element as a comparable value, or None when it says nothing."""
+        kids = [k for k in el if isinstance(k.tag, str)]
+        change = next((k for k in kids if k.tag == el.tag + "Change" and ours(k)), None)
+        if change is not None:
+            before = next((k for k in change if k.tag == el.tag), None)
+            kept = _UNRECORDED.get(el.tag, ())
+            kids = [k for k in kids if k.tag in kept] + (list(before) if before is not None else [])
+        inner = [c for c in (canon(k) for k in kids if not ours(k)) if c is not None]
+        own = attrs(el)
+        text = (el.text or "").strip()
+        if not inner and not own and not text and el.tag.endswith("Pr"):
+            return None
+        return (el.tag.rsplit("}", 1)[-1], own, text, tuple(sorted(inner, key=repr)))
+
+    def words(kind, text, fmt):
+        if not text:
+            return
+        if out and out[-1][0] == kind and out[-1][2] == fmt:
+            out[-1] = (kind, out[-1][1] + text, fmt)
+        else:
+            out.append((kind, text, fmt))
+
+    def walk(el, struck=False, fmt=None):
+        tag = el.tag
+        if not isinstance(tag, str) or tag in _NOISE:
+            return
+        local = tag.rsplit("}", 1)[-1]
+        if ours(el):
+            if local in ("ins", "moveTo"):
+                return
+            if local in ("del", "moveFrom"):
+                for k in el:
+                    walk(k, True, fmt)
+                return
+        if tag in (f"{W}commentRangeStart", f"{W}commentRangeEnd", f"{W}commentReference") \
+                and el.get(f"{W}id") not in comments:
+            return
+        if tag == f"{W}r":
+            rPr = el.find(f"{W}rPr")
+            look = canon(rPr) if rPr is not None else None
+            for k in el:
+                if k.tag != f"{W}rPr":
+                    walk(k, struck, (look,))
+            return
+        if tag in (f"{W}t", f"{W}delText"):
+            words("text" if tag == f"{W}t" or struck else "struck", el.text or "", fmt)
+            return
+        if tag in (f"{W}instrText", f"{W}delInstrText"):
+            words("field" if tag == f"{W}instrText" or struck else "struck field", el.text or "", fmt)
+            return
+        if tag.startswith(W) and local.endswith("Pr"):
+            c = canon(el)
+            if c is not None:
+                out.append(("properties", c, None))
+            return
+        if tag == f"{W}tr":
+            row = el.find(f"{W}trPr/{W}ins")
+            if row is not None and ours(row):
+                return
+        if tag == f"{W}p":
+            mark = el.find(f"{W}pPr/{W}rPr/{W}ins")
+            if mark is not None and ours(mark):          # the paragraph itself is ours
+                for k in el:
+                    if k.tag != f"{W}pPr":
+                        walk(k, struck, fmt)
+                return
+        at = len(out)
+        out.append(("start", (local, attrs(el), (el.text or "").strip()), fmt))
+        for k in el:
+            walk(k, struck, fmt)
+        # A container this tool added holds only its own insertion: a new table, or the new
+        # half of a replaced hyperlink.
+        inside = [x for x in out[at + 1:] if x[0] != "properties"
+                  and not (x[0] in ("start", "end") and x[1][0] in ("tblGrid", "gridCol"))]
+        if not inside and any(ours(x) for x in el.iter(f"{W}ins")) and local not in ("p", "tc"):
+            del out[at:]
+            return
+        out.append(("end", (local,), None))
+
+    walk(root)
+    return out
+
+
+def _first_difference(before, after):
+    """One sentence on where two `structure` lists part."""
+    k = next((i for i, (x, y) in enumerate(zip(before, after)) if x != y),
+             min(len(before), len(after)))
+    near = "".join(x[1] for x in before[:k] if x[0] == "text")[-40:]
+
+    def say(facts):
+        if k >= len(facts):
+            return "nothing more"
+        kind, what, fmt = facts[k]
+        other = (after if facts is before else before)
+        if kind == "text" and k < len(other) and other[k][:2] == (kind, what):
+            return f"{what[:30]!r} formatted {fmt!r}"[:220]
+        return f"{kind} {what!r}"[:220]
+    return (f"after {near!r}" if near else "at the start") + \
+        f": the source has {say(before)}, the copy {say(after)}"
+
+
+def _digest(z, name):
+    h = hashlib.sha256()
+    with z.open(name) as f:
+        for piece in iter(lambda: f.read(1 << 20), b""):
+            h.update(piece)
+    return h.hexdigest()
+
+
+def _is_story(name):
+    return name in ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml") or bool(
+        docxtext._NUMBERED.match(name))
+
+
+def _untouched(z):
+    """{part: digest} of everything this tool has no business changing. The stories, the
+    comments, the relationships and the content types have checks of their own."""
+    return {n: _digest(z, n) for n in z.namelist()
+            if not n.endswith(("/", ".rels")) and not _is_story(n)
+            and n not in ("word/comments.xml", "[Content_Types].xml")}
+
+
+def _content_types(z):
+    if "[Content_Types].xml" not in z.namelist():
+        return {}
+    return {(e.get("Extension") or "").lower() or e.get("PartName"): e.get("ContentType")
+            for e in docxtext.read_part(z, "[Content_Types].xml") if isinstance(e.tag, str)}
+
+
+def census(path, source=None):
+    """Counts of every preserved element type, plus comment ids and media files.
+
+    `source` is the census of the source file when `path` is a copy of it; without it every
+    revision and comment counts as the authors' own.
+    """
+    with docxtext.open_docx(path) as z:
+        return _census(z, source)
+
+
+def _census(z, source):
     counts = {tag: 0 for tag, _ in PRESERVE}
     unreadable = []
     text, per_part, fmt, instr, fmt_seq = 0, {}, Counter(), {}, {}
+    comment_ids, authors, bodies = set(), set(), {}
+    if "word/comments.xml" in z.namelist():
+        try:
+            root = docxtext.read_part(z, "word/comments.xml")
+        except (etree.XMLSyntaxError, docxtext.DocxRefused) as exc:
+            unreadable.append(f"word/comments.xml: {exc}")
+            root = []
+        for c in (root.findall(f"{W}comment") if len(root) else ()):
+            comment_ids.add(c.get(f"{W}id"))
+            authors.add(c.get(f"{W}author"))
+            bodies[c.get(f"{W}id")] = "".join(t.text or "" for t in c.iter(f"{W}t"))
+    known, facts = {}, {}
+    theirs = source["comment_ids"] if source else comment_ids
     for part in _parts(z):
         try:
-            root = etree.fromstring(z.read(part))
-        except etree.XMLSyntaxError as exc:
-            # NOT `continue`. A part that cannot be parsed contributes zero to every count
-            # in BOTH censuses, so everything in it can vanish while the comparison stays
-            # green — an all-clear from an input that was never read.
+            root = docxtext.read_part(z, part)
+        except (etree.XMLSyntaxError, docxtext.DocxRefused) as exc:
+            # NOT `continue` ALONE. A part that cannot be parsed contributes zero to every
+            # count in BOTH censuses, so everything in it can vanish while the comparison
+            # stays green — an all-clear from an input that was never read.
             unreadable.append(f"{part}: {exc}")
             continue
         for tag, _ in PRESERVE:
@@ -307,19 +543,18 @@ def census(path):
         fmt += _formatting(root)
         fmt_seq[part] = _format_sequence(root)
         instr[part] = field_instructions(root)
-    comment_ids, authors, bodies = set(), set(), {}
-    if "word/comments.xml" in z.namelist():
-        root = etree.fromstring(z.read("word/comments.xml"))
-        for c in root.findall(f"{W}comment"):
-            comment_ids.add(c.get(f"{W}id"))
-            authors.add(c.get(f"{W}author"))
-            bodies[c.get(f"{W}id")] = "".join(t.text or "" for t in c.iter(f"{W}t"))
+        if _is_story(part):
+            known[part] = revisions(root)
+            facts[part] = structure(root, _targets(z, part, unreadable),
+                                    source["revisions"].get(part, set()) if source
+                                    else known[part], theirs)
     # EMBEDDINGS TOO. `word/embeddings/` is where an embedded spreadsheet, a chart's
     # data workbook and any OLE object live: the `w:object` element pointing at one
     # survives every count while the file it points at does not.
     media = {n for n in z.namelist()
              if n.startswith(("word/media/", "word/embeddings/"))}
-    return {"counts": counts, "comment_ids": comment_ids, "authors": authors,
+    return {"revisions": known, "structure": facts, "untouched": _untouched(z),
+            "types": _content_types(z), "counts": counts, "comment_ids": comment_ids, "authors": authors,
             "bodies": bodies, "media": media, "text": text, "per_part": per_part,
             "formatting": fmt, "format_sequence": fmt_seq, "unreadable": unreadable,
             "rels": _relationships(z, unreadable),
@@ -328,7 +563,11 @@ def census(path):
 
 def check(src, out):
     """Returns a list of losses. Empty means nothing the author owned was removed."""
-    a, b = census(src), census(out)
+    try:
+        a = census(src)
+        b = census(out, a)
+    except docxtext.DocxRefused as exc:
+        return [f"the comparison could not be made: {exc}"]
     losses = []
     for tag, what in PRESERVE:
         if b["counts"][tag] < a["counts"][tag]:
@@ -352,8 +591,18 @@ def check(src, out):
         if cid in b["bodies"] and b["bodies"][cid] != body:
             losses.append(f"pre-existing comment {cid} was REWRITTEN: "
                           f"{body[:60]!r} -> {b['bodies'][cid][:60]!r}")
+    for name, was in a["untouched"].items():
+        if name not in b["untouched"]:
+            if name not in lost_media:
+                losses.append(f"{name}: the part is gone from the review copy")
+        elif b["untouched"][name] != was:
+            losses.append(f"{name}: its content CHANGED. This tool writes only into the text, "
+                          f"the notes, the headers and footers, and the comments.")
+    for key, was in a["types"].items():
+        if b["types"].get(key) != was:
+            losses.append(f"[Content_Types].xml: the entry for {key!r} is gone or changed")
     for part in a["per_part"]:
-        if part not in b["per_part"]:
+        if part not in b["per_part"] and part not in a["untouched"]:
             losses.append(f"{part}: the part is gone from the review copy")
     # THE INVARIANT. Reject every revision in the review copy and the source must come
     # back exactly. This is what makes the gate bind: it catches duplication (which a
@@ -414,6 +663,14 @@ def check(src, out):
             losses.append(f"relationship {key[1]} in {key[0]} was RETARGETED or removed: "
                           f"{val} -> {b['rels'].get(key)}. A hyperlink's address and an "
                           f"image's file live here, not in any element count.")
+    # LAST, BECAUSE IT SEES EVERYTHING: whatever a sentence above already names shows up here
+    # too, so it speaks only for a part that has no finding yet.
+    for part, before in a["structure"].items():
+        after = b["structure"].get(part)
+        if after is None or after == before or any(x.startswith(part) for x in losses):
+            continue
+        losses.append(f"{part}: undoing this tool's changes does not give the source's "
+                      f"structure back. {_first_difference(before, after)}")
     for u in a["unreadable"] + b["unreadable"]:
         losses.append(f"a part could not be READ, so nothing in it was compared: {u}")
     # A GREEN RESULT FROM AN EMPTY INPUT IS A FALSE GREEN. "0 elements vs 0 elements,
@@ -441,8 +698,8 @@ def main():
               "reject; a removal they cannot see is not something it is allowed to make.")
         return 1
     print("preservation: OK (figures, notes, links, bookmarks, tables, comments by id "
-          "and body, media, relationship targets, run formatting, and the rejected-view "
-          "text of every story character for character)")
+          "and body, media, relationship targets, formatting and properties, and the "
+          "rejected-view text of every story character for character)")
     return 0
 
 

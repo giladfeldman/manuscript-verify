@@ -7,6 +7,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
 import provenance                                                        # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def no_house_rules(monkeypatch):
+    """The wording rules of the person who runs the tests are not what is tested here."""
+    monkeypatch.setattr(provenance.housestyle, "introduced", lambda replace, find=None: [])
+
+
 def sourced(**over):
     e = {"id": "E1", "tier": 1, "find": "alpha = .214", "replace": "alpha = .940",
          "what": "reproduces the simulated dataset",
@@ -266,15 +272,15 @@ def test_a_named_row_locator_must_be_the_row_the_quote_is_on(tmp_path):
     assert bad and "not in any line" in bad[0], bad
 
 
-def test_a_quote_absent_from_a_file_with_no_row_locator_still_refuses(tmp_path):
-    (tmp_path / "notes.txt").write_text("alpha for the BIF scale was 0.9401\n",
-                                        encoding="utf-8")
-    ok = provenance.unquoted([sourced(source_ref="notes.txt:section-9",
-                                      source_quote="0.9401")], str(tmp_path))
-    assert ok == [], ok
-    bad = provenance.unquoted([sourced(source_ref="notes.txt:section-9",
-                                       source_quote="0.2140")], str(tmp_path))
-    assert bad and "is not in" in bad[0], bad
+def test_a_locator_that_is_nowhere_in_the_file_is_refused(tmp_path):
+    """`ref.csv:NOSUCHROW` fell through to a search of the whole file and verified."""
+    (tmp_path / "notes.txt").write_text("alpha for the BIF scale was 0.9401\n", encoding="utf-8")
+    for loc, quote, good in (("BIF", "0.9401", True), ("1", "0.9401", True),
+                             ("section-9", "0.9401", False), ("BI", "0.9401", False),
+                             ("BIF", "0.2140", False)):
+        got = provenance.unquoted([sourced(source_ref=f"notes.txt:{loc}", source_quote=quote)],
+                                  str(tmp_path))
+        assert (got == []) is good, (loc, quote, got)
 
 
 def test_a_correction_may_not_print_more_decimals_than_its_source():
@@ -410,3 +416,247 @@ def test_an_edit_carrying_both_a_replacement_and_a_restyle_is_refused():
     assert probs and "both a `replace` and a `format`" in probs[0], probs
     assert provenance.problems([sourced(find="alpha = .214", replace=None,
                                         format={"op": "italic", "span": "alpha"})]) == []
+
+
+# ---------------------------------------------------------------- the change follows from the quote
+def refused(find, replace, quote, says="", **over):
+    probs = provenance.problems([sourced(find=find, replace=replace, source_quote=quote, **over)])
+    assert probs, f"passed: {find!r} -> {replace!r} on {quote!r}"
+    assert says in " ".join(probs), probs
+
+
+def allowed(find, replace, quote, **over):
+    probs = provenance.problems([sourced(find=find, replace=replace, source_quote=quote, **over)])
+    assert probs == [], probs
+
+
+NUMBERS_REFUSED = [
+    ("p = .04, r = .20", "p = .20, r = .04", "p = .04, r = .20"),                 # swapped labels
+    ("p = .04, r = .20", "p = .20, r = .04", "row,0.04,0.20"),
+    ("40 women and 60 men", "60 women and 40 men", "40 women and 60 men"),
+    ("women 40, men 60", "men 40, women 60", "women 40, men 60"),
+    ("fell from 3.2 to 3.5", "fell from 3.5 to 3.2", "fell from 3.2 to 3.5"),
+    ("F(1, 282) = 5.10", "F(282, 1) = 5.10", "F(1, 282) = 5.10"),                 # degrees of freedom
+    ("90% CI [.04, .39]", "90% CI [.39, .04]", "90% CI [.04, .39]"),              # bounds
+    ("r = .11", "r = .94", "p = .94, r = .21"),                                   # another label's value
+    ("N = 0", "N = 1,000", "group 1"),                                            # was read as 1 and 0
+    ("N = 5", "N = 1", "N = 1,000"),
+    ("a .21 b .23 c .24", "a .22 b .22 c .22", "value 0.22"),                     # one value, written thrice
+    ("r = .11", "r = -.35", "r = .35"), ("r = .11", "r = .35", "r = \u2212.35"),   # sign
+    ("p = .2", "p = 3.2 \u00d7 10\u22125", "p = 3.2 \u00d7 10\u22124"),              # power of ten
+    ("p = .2", "p = 3.2e-5", "3.2 and 5"),
+    ("see Table 3", "see Table S3", "Table 3"),
+    ("N = 5", "N = 1", "alpha 0.94"),                                             # a fraction is not 1
+    ("two studies", "three studies", "two studies"),                              # written in words
+    ("as Study 1 showed", "as Study 3 showed", "as Study 1 showed"),              # one name for another
+    ("Smith (1999) showed", "Smith (2001) showed", "Smith (1999) showed"),
+    ("the mean was high", "the mean was high (N = 2001)", "the mean was high"),   # not a year
+    ("p = .2", "p = .161", "adjusted r: Yates = .161; p = .3"),
+    ("a (4.1), again 4.1", "a (4.2), again 4.2, and 4.2", "x = 4.2"),
+]
+
+
+@pytest.mark.parametrize("find, replace, quote", NUMBERS_REFUSED)
+def test_a_number_the_quote_does_not_give_is_refused(find, replace, quote):
+    refused(find, replace, quote, "writes")
+
+
+NUMBERS_ALLOWED = [
+    ("p = .04, r = .20", "p = .20, r = .04", "p = .20, r = .04"),                 # the output says so
+    ("N = 90", "N = 1,000", "n: 1000"), ("N = 90", "N = 1000", "N = 1,000"),
+    ("N = 90", "N = 940", "BIF,25,940,collected"),                                # cells, not 25,940
+    ("r = .11", "r = \u2212.35", "r = -0.3512"),
+    ("p = .2", "p = 3.2 \u00d7 10\u22125", "p = 3.2e-05"),
+    ("pp. 299-300", "pp. 299-308", "pages 299\u2013308"),
+    ("\u03b72 = .11", "\u03b7p2 = .22", "eta 0.2157"),                              # the 2 is part of the name
+    ("M = 23.1", "M = 24", "23.61"),
+    ("two studies", "three studies", "there were 3 studies"),
+    ("two studies", "2 studies", "two studies"),
+    ("In 40 participants, the mean was 3.2", "The mean was 3.2 in 40 participants", "mean 3.2"),
+    ("Study 1 and Study 2 differ", "Study 2 and Study 1 differ", "Study 1 and Study 2 differ"),
+    ("M = 3.2, SD = 1.1", "SD = 1.1, M = 3.2", "M = 3.2, SD = 1.1"),
+    ("alpha = .80", "\u03b1 = .80", "alpha = .80"),                                # only the symbol changes
+    ("as shown", "as shown (Table S5, Figures S1 and S2)", "as shown"),            # a name, not a value
+    ("All results", "The results of Studies 1 and 2, but not Study 3", "All results"),
+    ("a control", "a control, as in Smith et al. (1999) and Jones (2001)", "a control"),
+    ("a control", "a control (Smith & Jones, 1999; Lee, 2001a)", "a control"),
+    ("(opposite)", "against Hypothesis 2", "(opposite)"),
+    ("any comparison", "any comparison (p = .161, Fisher\u2019s p = .140)",
+     "\u03c7(1) = 7.2, p = .007; adjusted p: Yates = .161, uncorrected = .108, Fisher = .140"),
+    ("(B = 8.59), so 8.59 times", "(B = 8.62), so 8.62 times", "B = 8.62"),       # it was written twice
+]
+
+
+@pytest.mark.parametrize("find, replace, quote", NUMBERS_ALLOWED)
+def test_a_number_the_quote_gives_still_ships(find, replace, quote):
+    allowed(find, replace, quote)
+
+
+def test_a_derivation_must_say_what_the_value_was_computed_from():
+    k = dict(find="p = .04", replace="p = .99", quote="F(1, 282) = 0.001")
+    refused(**k, derivation="the value is .99", says="computed from")
+    refused(**k, derivation=".99", says="computed from")
+    allowed(**k, derivation=".99 follows from F = 0.001 with df 1 and 282")
+    allowed(**k, derivation=".99 is recomputed from the statistic in this sentence")
+
+
+def test_a_name_put_in_the_place_of_another_only_has_to_be_named():
+    allowed("see Figure 1", "see Figure S1", "see Figure 1", derivation="Figure S1: supplement")
+    allowed("Smith (1999)", "Smith (2001)", "Smith (1999)", derivation="Smith (2001), the reference list")
+    allowed("the form", "the form AB12345", "the form", derivation="AB12345: consent form")
+    refused("the form", "the form AB12345", "the form", "writes")
+    refused("paid \u00a370", "paid \u00a380", "paid \u00a370", "computed from", derivation="\u00a380 in the survey file")
+
+
+def test_swapped_numbers_ship_when_the_derivation_explains_them():
+    allowed("p = .04, r = .20", "p = .20, r = .04", "row,0.04,0.20",
+            derivation="columns are r then p: r = .04 and p = .20")
+
+
+REVERSED = [
+    ("scores increased", "scores decreased sharply", "alpha for the scale"),
+    ("scores were higher", "scores were lower", "scores were higher"),
+    ("a positive correlation", "a negative correlation", "r is printed"),
+    ("H1 was supported", "H1 was not supported", "H1 was supported"),
+    ("the effect was not significant", "the effect was significant", "p is printed"),
+    ("a non-significant effect", "a significant effect", "p is printed"),
+    ("more accurate", "less accurate", "x"),
+    ("was successful", "was unsuccessful", "x"), ("the sample was measured", "the sample was not measured", "x"),
+    ("higher in men and lower in women", "lower in men and higher in women", "x"),
+    ("fewer than 30", "more than 30", "x"), ("r < 30", "r > 30", "x"),
+    ("above the midpoint", "below the midpoint", "x"),
+    ("the scores increased", "the scores decreased", "Before, the scores increased. Later they rose."),
+    ("We did not find support for the effect in men.", "We found support for the effect in men.", "p = .01"),
+    ("We did not find a difference in recall.", "We found a difference in recall.", "p = .01"),
+    ("the absence of a difference in recall", "a difference in recall", "p = .01"),
+    ("Age was measured. Sex was measured.", "Age was measured. Sex was not measured.", "x"),
+    ("H1 was supported.", "H1 was not supported, because nobody read the cue in the second task.", "x"),
+    ("Scores increased in all four conditions and in both samples.", "Scores decreased.", "x"),
+    ("We ran a test. Scores increased with age in men. The task took an hour.",
+     "We ran four new tests of the plan. Scores decreased with age in men. Nobody left.", "x"),
+]
+
+
+@pytest.mark.parametrize("find, replace, quote", REVERSED)
+def test_a_reversed_claim_needs_the_quote_or_a_reason(find, replace, quote):
+    refused(find, replace, quote, "turns the claim round")
+    refused(find, replace, quote, "turns the claim round", source="judgement", layer="3-overclaim",
+            alternatives="keeping the sentence")
+    allowed(find, replace, replace)                                              # the quote says it
+    allowed(find, replace, quote, derivation=f"{replace}, as Table 2 shows: M = 3.1 before and 2.4 after")
+
+
+HONEST_REWORDING = [
+    ("proves that framing causes choice", "suggests that framing may influence choice"),
+    ("we failed to find support for H1", "we did not find support for H1"),
+    ("scores were higher in A", "scores were greater in A"),
+    ("the effect was not significant", "the effect was non-significant"),
+    ("it is not likely that", "it is unlikely that"),
+    ("significantly increased", "increased"),
+    ("There was a increase", "There was an increase"),
+    ("participants whom completed the survey", "participants who completed the survey"),
+    ("no effect was found in the sample", "we did not find an effect in the sample"),
+    ("not only increased", "increased"),
+    ("The results was clear.", "The results were clear, and the two conditions differed."),
+    ("The effect was not large, and it was small.", "The effect was small."),
+    ("fewer than expected", "less than expected"),
+    ("we did not find such differences in recall", "we did not find support for such differences in recall"),
+    ("evidence for absence of difference in recall", "evidence for the hypothesis of no difference in recall"),
+    ("Smith reported the share", "Age was not reported by Jones; Smith reported the share"),
+    ("The share of choices for red and blue, excluding the spare one, across all old and new conditions.",
+     "Panel A shows one bar per task. Panel B shows every answer, including the spare one."),
+    ("We ran a test to compare the first liking for the two goods in each task, on each day and in each sample.",
+     "We give the first liking for the two goods as percentages, and did not test it further here."),
+]
+
+
+@pytest.mark.parametrize("find, replace", HONEST_REWORDING)
+def test_honest_rewording_is_not_blocked(find, replace):
+    """Words that changed are not demanded from the quote; only a turned claim is."""
+    allowed(find, replace, find, source="judgement", layer="5-prose",
+            alternatives="keeping the sentence (rejected: unclear)")
+    allowed(find, replace, find, source="document", layer="1-coherence", source_ref="m.docx:para 3")
+
+
+# ---------------------------------------------------------------- inserted blocks
+def block(*content, **over):
+    return sourced(find=_DROP, replace=_DROP, source_ref="out.txt:2", source_quote="N = 128, p = .031",
+                   block={"op": "insert", "after": "Results", "content": list(content)}, **over)
+
+
+def test_the_numbers_of_an_inserted_block_need_a_source():
+    probs = provenance.problems([block({"text": "N = 99999, p = .99, a made-up sentence."})])
+    assert probs and "'99999'" in probs[0] and "'.99'" in probs[0], probs
+    assert provenance.problems([block({"type": "table", "rows": [["N", "p"], ["128", ".77"]]})])
+    assert provenance.problems([block({"text": "p = .128, N = 31"})])
+
+
+def test_a_paragraph_from_the_authors_own_output_ships(tmp_path):
+    (tmp_path / "out.txt").write_text("Study 2\nN = 128, p = .031\nmean A 3.21\nmean B 2.87\n", encoding="utf-8")
+    text = {"text": "We recruited 128 people (N = 128; p = .031). The means were 3.21 and 2.87."}
+    assert provenance.problems([block(text)]), "3.21 and 2.87 are on other lines, and nothing says so"
+    good = block(text, derivation="the means are printed at out.txt:3-4")
+    assert provenance.problems([good]) == [] and provenance.unquoted([good], str(tmp_path)) == []
+    for wrong in ("out.txt:1", "out.txt:3-400", "gone.txt:3"):
+        assert provenance.unquoted([block(text, derivation=f"the means are printed at {wrong}")], str(tmp_path)), wrong
+    assert provenance.problems([block({"text": "The design was between subjects."})]) == []
+
+
+def test_a_derivation_may_cite_paragraphs_of_the_document(tmp_path):
+    e = block({"text": "The mean was 4.20."}, source="document", layer="1-coherence",
+              derivation="taken from main.docx:para 1")
+    e.update(source_ref="main.docx:para 0", source_quote="Results")
+    assert provenance.problems([e]) == []
+    assert provenance.unquoted([e], str(tmp_path), paras=["Results", "M = 4.20"]) == []
+    assert provenance.unquoted([e], str(tmp_path), paras=["Results", "M = 4.30"])
+
+
+# ---------------------------------------------------------------- the shape of an edit
+@pytest.mark.parametrize("over", [dict(replace=123), dict(replace=.22), dict(find=5), dict(source_quote=0.94),
+                                  dict(derivation=["a"]), dict(layer=1), dict(source_ref=12)])
+def test_a_field_that_is_not_text_is_refused_not_a_crash(over, tmp_path):
+    e = sourced(**over)
+    probs = provenance.problems([e])
+    assert probs and "not text" in probs[0], probs
+    assert provenance.unquoted([e], str(tmp_path)) == []
+    assert provenance.problems(["not a mapping"])
+
+
+def test_a_format_only_edit_owes_a_reason_and_no_source():
+    e = {"id": "E1", "layer": "1-apa7", "find": "p = .03", "replace": None, "format": {"op": "italic", "span": "p"}}
+    assert any("no reason" in x for x in provenance.problems([e]))
+    assert provenance.problems([dict(e, what="APA sets p in italics")]) == []
+    assert provenance.problems([dict(e, why="APA sets p in italics")]) == []
+
+
+def test_a_link_out_of_the_source_root_is_refused(tmp_path):
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (tmp_path / "secret.csv").write_text("BIF,25,0.9401\n", encoding="utf-8")
+    try:
+        os.symlink(tmp_path / "secret.csv", root / "ref.csv")
+    except OSError:
+        pytest.skip("this account may not make symbolic links")
+    bad = provenance.unquoted([sourced(source_ref="ref.csv:1", source_quote="BIF,25,0.9401")], str(root))
+    assert bad and "outside the source root" in bad[0], bad
+
+
+def test_a_path_on_another_drive_is_refused_not_a_crash(tmp_path):
+    bad = provenance.unquoted([sourced(source_ref="Q:/x/ref.csv:1")], str(tmp_path))
+    assert bad and ("outside" in bad[0] or "does not exist" in bad[0]), bad
+
+
+# ---------------------------------------------------------------- style rules read signs and every operator
+@pytest.mark.parametrize("text", [
+    "r = -0.28", "r = \u22120.28", "r(215) = \u20130.21", "p \u2264 0.001", "alpha \u2265 0.70", "r = 0.28",
+    "p \u2264 .05", "p <= .05", "p < .05", "CI [\u22120.10, .20]", "CI [\u2212.1, .20]"])
+def test_a_style_error_behind_a_sign_or_another_operator_is_refused(text):
+    assert provenance.apa_style(text, "old"), text
+    assert not provenance.apa_style(text, text), "what the document already prints is not the edit's doing"
+
+
+@pytest.mark.parametrize("text", [
+    "r = -.28", "r = \u2212.28", "p < .001", "p = .032", "alpha \u2265 .70", "\u03b2 = -0.53", "d = -0.28",
+    "CI [\u2212.10, .20]", "p. 10"])
+def test_the_correct_form_of_the_same_values_is_not(text):
+    assert provenance.apa_style(text, "old") == []

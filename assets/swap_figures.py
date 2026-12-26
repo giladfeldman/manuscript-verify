@@ -40,6 +40,8 @@ import zipfile
 
 import yaml
 from lxml import etree
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine", "tools"))
+import docxtext   # noqa: E402
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -50,7 +52,7 @@ REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 IMG_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
 q = lambda ns, t: f"{{{ns}}}{t}"
-AUTHOR, INITIALS, DATE = "1-exhibits", "1E", "2026-01-01T00:00:00Z"   # same date convention as redline.py
+AUTHOR, INITIALS, DATE = "1-exhibits", "1E", docxtext.revision_stamp()   # the time of the run, as redline.py
 EMU = 914400
 
 
@@ -83,7 +85,24 @@ def action(e):
 
 
 def media_name(e):
-    return f"figure_{e['id'].lower().replace('-', '')}.png"
+    """The new picture's file name, made from the id. Only letters, digits and _ are kept: an id holding `/` or `..` would
+    otherwise put the file outside word/media/."""
+    return "figure_" + re.sub(r"[^a-z0-9_]+", "_", str(e["id"]).lower().replace("-", "")) + ".png"
+
+
+def check_names(spec, there):
+    """Refuse two entries that would share a file name, and a name the document already uses."""
+    names = [media_name(e) for e in spec if action(e) != "delete"]
+    for n in names:
+        if names.count(n) > 1:
+            raise SystemExit(f"two ids of the figure list make the same file name {n}: give them different ids")
+        if f"word/media/{n}" in there:
+            raise SystemExit(f"the document already holds a picture {n}: give this entry another id (or this copy already has its new figures)")
+
+
+def holds(text, words):
+    """`Figure S1` is not in `Figure S10`."""
+    return docxtext.quote_at(text, words) >= 0
 
 
 def para_text(p):
@@ -159,17 +178,19 @@ def note_para(text, run_props_from=None):
 
 
 def swap(review, spec, source_root):
-    with zipfile.ZipFile(review) as z:
+    with docxtext.open_docx(review) as z:
         parts = {n: z.read(n) for n in z.namelist()}
-    doc = etree.fromstring(parts["word/document.xml"])
-    rels = etree.fromstring(parts["word/_rels/document.xml.rels"])
-    ct = etree.fromstring(parts["[Content_Types].xml"])
+    check_names(spec, {n.lower() for n in parts})
+    parse = lambda n: docxtext.parse_xml(parts[n], n)
+    doc = parse("word/document.xml")
+    rels = parse("word/_rels/document.xml.rels")
+    ct = parse("[Content_Types].xml")
     if "word/comments.xml" not in parts:   # the first comment of this document
         parts["word/comments.xml"] = f'<w:comments xmlns:w="{W}"/>'.encode()
         etree.SubElement(ct, q(CT, "Override"), PartName="/word/comments.xml", ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml")
         used = {r.get("Id") for r in rels}
         etree.SubElement(rels, q(REL, "Relationship"), Id=next(f"rId{n}" for n in range(1, len(used) + 2) if f"rId{n}" not in used), Type=IMG_REL.replace("/image", "/comments"), Target="comments.xml")
-    comments = etree.fromstring(parts["word/comments.xml"])
+    comments = parse("word/comments.xml")
     by_rid = media_by_rid(rels)
     rid_of = {os.path.basename(t): rid for rid, t in by_rid.items()}
     ids = [int(x) for x in re.findall(rb'w:id="(\d+)"', parts["word/document.xml"])]
@@ -177,10 +198,10 @@ def swap(review, spec, source_root):
     next_id = max(ids, default=0) + 1
     next_cid = max([int(c.get(q(W, "id"))) for c in comments.iter(q(W, "comment"))] + [-1]) + 1
     story_ids = [int(x.get("id")) for n, b in parts.items() if re.match(r"word/(header|footer)\d*\.xml$", n)
-                 for x in etree.fromstring(b).iter(q(WP, "docPr"))]        # namespace-aware, any prefix
+                 for x in docxtext.parse_xml(b, n).iter(q(WP, "docPr"))]        # namespace-aware, any prefix
     next_doc_pr = max([int(x.get("id")) for x in doc.iter(q(WP, "docPr"))] + story_ids + [0]) + 1
     rid_nums = [int(r.get("Id")[3:]) for r in rels if r.get("Id", "").startswith("rId") and r.get("Id")[3:].isdigit()]
-    next_rid = max(rid_nums) + 1
+    next_rid = max(rid_nums, default=0) + 1
     if not any(d.get("Extension") == "png" for d in ct.iter(q(CT, "Default"))):
         etree.SubElement(ct, q(CT, "Default"), Extension="png", ContentType="image/png")
 
@@ -284,7 +305,7 @@ def swap(review, spec, source_root):
                 mark_para(p, "del", next_id); next_id += 1
             print(f"   {e['id']}: {e['old_media']} deleted")
         else:                                                           # insert
-            hits = [p for p in doc.iter(q(W, "p")) if e["after"] in para_text(p)]
+            hits = [p for p in doc.iter(q(W, "p")) if holds(para_text(p), e["after"])]
             if len(hits) != 1:
                 raise SystemExit(f"{e['id']}: 'after' text {e['after']!r} is in {len(hits)} paragraphs; expected one")
             new_rid, name, (wpx, hpx) = add_png(e)
@@ -329,8 +350,8 @@ def check(base, review, spec, source_root="."):
     Not checked here: that each new picture is the right figure for its caption (the spec pairs them) and how
     Word paginates (render the pages)."""
     def load(p):
-        with zipfile.ZipFile(p) as z:
-            return etree.fromstring(z.read("word/document.xml")), media_by_rid(etree.fromstring(z.read("word/_rels/document.xml.rels")))
+        with docxtext.open_docx(p) as z:
+            return docxtext.read_part(z, "word/document.xml"), media_by_rid(docxtext.read_part(z, "word/_rels/document.xml.rels"))
     bd, bm = load(base); rd, rm = load(review)
     b = [os.path.basename(bm[r]) for r in embeds(bd, "none")]
     rej = [os.path.basename(rm[r]) for r in embeds(rd, "ins")]
@@ -352,11 +373,11 @@ def check(base, review, spec, source_root="."):
         new_bytes = {e["id"]: open(os.path.join(source_root, e["new_png"]), "rb").read() for e in new_entries}
         ok5 = all(("word/media/" + media_name(e)) in names and                       # missing part = False, not a crash
                   zr.read("word/media/" + media_name(e)) == new_bytes[e["id"]] for e in new_entries)
-        ct = etree.fromstring(zr.read("[Content_Types].xml"))
+        ct = docxtext.read_part(zr, "[Content_Types].xml")
         png_default = any(d.get("Extension", "").lower() == "png" and d.get("ContentType") == "image/png" for d in ct.iter(q(CT, "Default")))
         overrides = {o.get("PartName"): o.get("ContentType") for o in ct.iter(q(CT, "Override"))}
         ok8 = all(overrides.get("/word/media/" + media_name(e), "image/png" if png_default else None) == "image/png" for e in new_entries)
-        stories = [rd] + [etree.fromstring(zr.read(n)) for n in names if re.match(r"word/(header|footer)\d*\.xml$", n)]
+        stories = [rd] + [docxtext.read_part(zr, n) for n in names if re.match(r"word/(header|footer)\d*\.xml$", n)]
     ids = [x.get("id") for st in stories for x in st.iter(q(WP, "docPr"))]
     ok6 = len(ids) == len(set(ids))
     from collections import Counter
@@ -389,7 +410,7 @@ def check(base, review, spec, source_root="."):
             p = parent if parent.tag == q(W, "p") else next(a for a in parent.iterancestors() if a.tag == q(W, "p"))
             mark = p.find(f"{{{W}}}pPr/{{{W}}}rPr/{{{W}}}ins")
             prev = p.getprevious()
-            ok9 = ok9 and mark is not None and prev is not None and e["after"] in para_text(prev)
+            ok9 = ok9 and mark is not None and prev is not None and holds(para_text(prev), e["after"])
             base_cx = int(round(float(e["width_in"]) * EMU))
         if e.get("note"):                                       # the note paragraph follows, inserted
             pp = ins if ins.tag == q(W, "p") else next(a for a in ins.iterancestors() if a.tag == q(W, "p"))

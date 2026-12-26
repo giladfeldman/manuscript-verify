@@ -44,7 +44,7 @@ helped to make the error lists. About 4% of the listed errors were found by no r
 
 **The read against the original article.** On a paper whose errors were mostly about the original, one read with only that job
 reported 8 to 10 extra must-fix errors, against 1 to 4 for one more plain read; that is one paper, so provisional. `start` adds it when
-`--target` is given and more than one read is asked for (`original-read-brief.md`, always Opus). It does not count as a plain
+`--target` is given and more than one read is asked for (`original-read-brief.md`, with the setting `careful_model`; both papers were measured with Opus). It does not count as a plain
 read, a failed one is replaced by the same kind (`start --add --n 1`), and `COVERAGE.md` says how many of the original's pages it
 opened as images. No original article: `prepare --no-target "<none exists, or where you looked>"`.
 
@@ -144,7 +144,10 @@ added:                               # findings of programs, tracing or checklis
   interval) never delivers a correction in words beside it by itself; list it here if it does all of it. The list is written
   anew each time, so `--covers` holds all of them.
 - A place where nothing should change goes in a small file passed with `--waive` (`F-012-a-m305: only cited as the source`),
-  and ISSUES.md names it with that reason. Never waive a place because it is laborious.
+  and ISSUES.md names it with that reason, in the same words: `delivered` compares them. Never waive a place because it is laborious.
+- `fold` wants a reason for every place whose words read as before, also when the edit changes only the format (italics, a style).
+- A finding that ships as a comment needs a comment edit of its own. A question written into the comment of a tracked change does not count.
+- An edit id of the form `F-<number>` belongs to the final list. Name your own edits differently, such as `M-321`.
 - `delivered` removes the private text folder when everything arrived. If a run stops early, run `clean` yourself.
 
 ## What a text read cannot see

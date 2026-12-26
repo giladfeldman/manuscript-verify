@@ -25,7 +25,7 @@ def test_a_copy_with_a_big_new_table_is_still_a_copy(run):   # many inserted cel
     run.start(ODDS)
     assert run.build({"confirmed": ["R1-001"]}, DONE)[0] == 0
     c = docx(run.tmp / "main-AI.docx", MAIN[0], FIXED, *[NEW("cell")] * 40, MAIN[2])
-    assert not any("not a copy" in e for e in I.check_copies(run.out, [c]))
+    assert not any("not a copy" in e for e in I.check_copies(run.out, {c: {}}))
 
 
 # ---------------------------------------------------------------- fold
@@ -88,9 +88,9 @@ def test_words_another_edit_replaced_need_no_code_edit(run, monkeypatch, cell, o
     monkeypatch.setattr(R, "state", lambda out: {"files": []})
     os.makedirs(run.out, exist_ok=True)
     R.dump({"findings": [{"id": "F-001", "ship": "tracked", "actions": [{"id": "F-001-a", "doc": "main", "places": ["F-001-a-m3"], "code_edit": {"find": "= 1.19", "replace": "=1.19"}}]}]}, os.path.join(run.out, "FINDINGS-FINAL.yaml"))
-    assert I.check_copies(run.out, [copy])
+    assert I.check_copies(run.out, {copy: {}})
     json.dump({"F-001-a-m3": "M-7"}, open(os.path.join(run.out, "fold-main.json"), "w"))
-    assert (I.check_copies(run.out, [copy]) == []) == ok
+    assert (I.check_copies(run.out, {copy: {}}) == []) == ok
 
 
 def test_a_refused_fold_leaves_no_old_record(run):
@@ -256,7 +256,7 @@ def test_the_authors_own_open_change_is_not_the_code_edit(run, monkeypatch):
     monkeypatch.setattr(R, "state", lambda out: {"files": []})
     os.makedirs(run.out, exist_ok=True)
     R.dump({"findings": [{"id": "F-001", "ship": "tracked", "actions": [{"id": "F-001-a", "doc": "main", "places": ["F-001-a-m3"], "code_edit": {"find": "1.2", "replace": "3.4"}}]}]}, os.path.join(run.out, "FINDINGS-FINAL.yaml"))
-    assert any("does not read '3.4'" in e for e in I.check_copies(run.out, [copy]))
+    assert any("does not read '3.4'" in e for e in I.check_copies(run.out, {copy: {}}))
 
 
 def test_delivered_refuses_reads_that_were_never_collected(run):
@@ -355,3 +355,52 @@ def test_a_main_text_that_is_no_word_file_is_said_to_be_unchecked(run):
     assert run.go(I, "make", "--no-fetch")[0] == 0
     it = yaml.safe_load(open(os.path.join(run.out, "items.yaml"), encoding="utf-8"))
     assert [x["id"] for x in it["not_run"]] == ["X-supplementary-checkers"], it["not_run"]
+
+
+# ---------------------------------------------------------------- finish_copy: all or nothing, and once
+def test_a_run_that_stops_leaves_the_copy_as_it_was(tmp_path):
+    base = docx(tmp_path / "b.docx", *MAIN, "The power text used V = 0.19 here.")
+    copy = docx(tmp_path / "c.docx", MAIN[0], FIXED, NEW("A new red paragraph."), MAIN[2], "The power text used V = 0.19 here.")
+    before = open(copy, "rb").read()
+    rc, out = tool("finish_copy.py", base, copy, "--accepted", tmp_path / "a.txt")
+    assert rc != 0 and "STOPPED at apa_bounded" in out and "1 inherited colour(s) removed" in out, out
+    assert open(copy, "rb").read() == before and not [f for f in os.listdir(tmp_path) if "finishing" in f]
+
+
+def test_a_finished_copy_is_not_finished_again(tmp_path):
+    base, copy = docx(tmp_path / "b.docx", *MAIN), docx(tmp_path / "c.docx", MAIN[0], FIXED, NEW("New."), MAIN[2])
+    rec = copy + ".delivery.json"
+    json.dump({"edits": {}, "self_check": "ok", "failed": []}, open(rec, "w"))
+    os.utime(rec, (1_700_000_000, 1_700_000_000))
+    a = ["finish_copy.py", base, copy, "--accepted", tmp_path / "a.txt"]
+    assert tool(*a)[0] == 0 and json.load(open(rec))["finished_sha256"] and os.stat(rec).st_mtime == 1_700_000_000
+    rc, out = tool(*a)
+    assert rc != 0 and "already finished" in out, out
+
+
+def test_finish_stops_when_the_base_lost_a_property(tmp_path):   # the text check cannot see it
+    big = '<w:p><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>Title</w:t></w:r></w:p>'
+    base, copy = docx(tmp_path / "b.docx", big, *MAIN), docx(tmp_path / "c.docx", big.replace("40", "20"), MAIN[0], FIXED, MAIN[2])
+    rc, out = tool("finish_copy.py", base, copy, "--accepted", tmp_path / "a.txt")
+    assert rc != 0 and "STOPPED at preservation" in out, out
+
+
+def test_a_repair_is_dated_now_and_signed_by_the_tool(tmp_path):
+    empty = '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr></w:p>'
+    c = docx(tmp_path / "c.docx", MAIN[0], empty)
+    assert tool("empty_headings.py", c)[0] == 0
+    import zipfile
+    xml = zipfile.ZipFile(c).read("word/document.xml").decode()
+    assert "pPrChange" in xml and "2026-01-01T00:00:00Z" not in xml
+
+
+def test_a_margin_repair_is_not_signed_by_a_co_author(tmp_path):
+    theirs = change("We recruited ", "90", "100", " people.").replace('w:author="a"', 'w:author="Co-author"')
+    sect = '<w:sectPr><w:pgMar w:left="1440" w:right="0"/></w:sectPr>'
+    b, c = docx(tmp_path / "b.docx", theirs, f"<w:p><w:pPr>{sect}</w:pPr></w:p>"), docx(tmp_path / "c.docx", theirs, f"<w:p><w:pPr>{sect}</w:pPr></w:p>")
+    rc, out = tool("style_inserted.py", c, b)
+    assert rc == 0 and "1 page margin(s) restored" in out, out
+    import re
+    import zipfile
+    mark = re.search(r"<w:sectPrChange[^>]*>", zipfile.ZipFile(c).read("word/document.xml").decode()).group(0)
+    assert "5-prose" in mark and "Co-author" not in mark, mark

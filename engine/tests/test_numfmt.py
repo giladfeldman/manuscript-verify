@@ -66,3 +66,24 @@ def test_smallest_nonzero_names_the_threshold_a_value_rounds_below():
     assert numfmt.smallest_nonzero(3) == ".001"
     assert numfmt.smallest_nonzero(2) == ".01"
     assert numfmt.smallest_nonzero(0) is None
+
+
+def test_scientific_notation_carries_the_precision_of_its_last_digit():
+    assert numfmt.dec("5e-3") == 3 and numfmt.dec("2.9E-4") == 5
+    assert numfmt.dec("1.2e3") == -2, "the last printed digit counts hundreds"
+    assert numfmt.dec("2.9 \u00d7 10^-4") == 5
+    # Plain numbers keep the reading they had.
+    assert [numfmt.dec(x) for x in ("12", "1200", ".214", "-0.30", "1,024")] == [0, 0, 3, 2, 0]
+
+
+def test_a_printed_number_is_read_whole_or_not_at_all():
+    assert float(numfmt.number("1,234.5")) == 1234.5
+    assert float(numfmt.number("\u2212.35")) == -.35
+    assert float(numfmt.number("2.8 \u00d7 10\u207b\u2074")) == 2.8e-4
+    for bad in ("0,017", "3 \u00d7 104", "<.01", "", "nan"):
+        assert numfmt.number(bad) is None, bad
+
+
+def test_a_value_printed_in_scientific_notation_is_not_rounded_away():
+    assert numfmt.fmt_like("0.0009", "9e-04") == "0.0009"
+    assert numfmt.fmt_like("1234.5", "1.2e3") == "1200"

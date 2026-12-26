@@ -7,8 +7,6 @@ WHY THIS EXISTS
     this project exists to make impossible: not a wrong answer, an unasked question.
     A document's footnotes may be empty, so that nothing is lost and nobody notices, while
     a supplementary with thousands of paragraphs carries numbers that were never read.
-    supplementary is a different story: 2112 paragraphs, 147 of them carrying numbers, and
-    it had never been run through the pipeline at all.
 
 TWO GUARANTEES
 
@@ -28,11 +26,139 @@ PART-AWARENESS IS THE CALLER'S JOB TOO
     footnote must never be allowed to govern a body statistic, and a header's running
     title must never bound a table note's scope. `part_span()` gives those bounds.
 """
-import re, zipfile
+import collections, datetime, os, re, zipfile
 from lxml import etree
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+
+M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+MAIN = "word/document.xml"
+
+
+# ------------------------------------------------------------------ opening a file safely
+# A manuscript comes from somebody else, so it is untrusted input. The limits are far above
+# a real manuscript: hundreds of MB of high-resolution figures are normal, while its XML
+# parts are text and stay small. All sizes are UNCOMPRESSED, as the archive declares them;
+# `zipfile` never reads more than the declared size of an entry.
+MB = 1024 * 1024
+MAX_ENTRIES = 20_000
+MAX_XML = 256 * MB                 # one XML part
+MAX_XML_TOTAL = 768 * MB
+MAX_ENTRY = 2048 * MB              # one picture or embedded file
+MAX_TOTAL = 8192 * MB
+#: Word's repetitive markup compresses well (30:1 is ordinary), so the ratio is judged only
+#: for XML parts big enough to hurt.
+RATIO_FROM = 32 * MB
+MAX_RATIO = 250
+
+
+class DocxRefused(zipfile.BadZipFile, ValueError):
+    """The file is not a Word document this tool will read. The message says why.
+
+    A `BadZipFile`, so that a caller which already handles "this is no .docx" handles it.
+    """
+
+
+def _is_xml(name):
+    return name.lower().endswith((".xml", ".rels", ".vml"))
+
+
+def _check_package(z, path):
+    infos = z.infolist()
+    name = os.path.basename(str(path))
+    if len(infos) > MAX_ENTRIES:
+        raise DocxRefused(f"{name}: holds {len(infos)} files; a Word document holds far fewer "
+                          f"(limit {MAX_ENTRIES}).")
+    # OPC part names are case-insensitive, so two spellings of one name are one part twice.
+    seen = collections.Counter(i.filename.lower() for i in infos)
+    twice = sorted(n for n, k in seen.items() if k > 1)
+    if twice:
+        raise DocxRefused(f"{name}: the part {twice[0]!r} is in the file twice, and programs "
+                          f"differ in which copy they show. Open it in Word, save it under a "
+                          f"new name and use that file.")
+    total = xml = 0
+    for i in infos:
+        total += i.file_size
+        if i.file_size > MAX_ENTRY or total > MAX_TOTAL:
+            raise DocxRefused(f"{name}: unpacks to more than this tool will read (at "
+                              f"{i.filename!r}).")
+        if not _is_xml(i.filename):
+            continue
+        xml += i.file_size
+        ratio = i.file_size / max(1, i.compress_size)
+        if i.file_size > MAX_XML or xml > MAX_XML_TOTAL or (
+                i.file_size > RATIO_FROM and ratio > MAX_RATIO):
+            raise DocxRefused(f"{name}: the part {i.filename!r} unpacks to "
+                              f"{i.file_size // MB} MB ({ratio:.0f} times its packed size). "
+                              f"That is no manuscript text; the file is refused.")
+    if MAIN not in z.namelist():
+        # Without this the reader returned the headers alone, and every check reported
+        # "0 findings" on a file whose text it never saw.
+        raise DocxRefused(f"{name}: has no {MAIN}, so there is no manuscript text to read. "
+                          f"If Word opens it, save it there as a new .docx and use that file.")
+
+
+def open_docx(path):
+    """The .docx as an open `zipfile.ZipFile`, checked first; use it in a `with`.
+
+    Raises `DocxRefused` for something that is no Word document, holds a part twice, or
+    unpacks to an absurd size. Read its XML parts with `read_part`.
+    """
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise DocxRefused(f"{os.path.basename(str(path))}: is not a .docx file (an old .doc and "
+                          f"a password-protected file look like this too). Save it in Word as a "
+                          f"plain .docx.") from None
+    try:
+        _check_package(z, path)
+    except BaseException:
+        z.close()
+        raise
+    return z
+
+
+def parse_xml(data, name="part"):
+    """The root element of one XML part, parsed without entities, network or huge nodes.
+
+    A document type declaration is refused outright: the Word format forbids it, and with
+    entities merely left unexpanded the text they stand for would vanish without a word.
+    """
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False,
+                             dtd_validation=False, huge_tree=False)
+    root = etree.fromstring(data, parser)
+    if root.getroottree().docinfo.internalDTD is not None:
+        raise DocxRefused(f"{name}: declares a document type (DTD), which a Word document may "
+                          f"not. The file is refused.")
+    return root
+
+
+def read_part(z, name):
+    """One XML part of an open package, as a root element."""
+    return parse_xml(z.read(name), name)
+
+
+# ------------------------------------------------------------------ the date of a revision
+def revision_stamp():
+    """The `w:date` this tool writes on its tracked changes and comments: now.
+
+    LOCAL TIME WITH A `Z`, because that is what Word writes and shows, so the tool's changes
+    sort correctly among the authors' own. For byte-identical output set SOURCE_DATE_EPOCH
+    (seconds since 1970, read as UTC), the usual variable for reproducible builds.
+    """
+    fixed = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if fixed:
+        try:
+            when = datetime.datetime.fromtimestamp(int(fixed), datetime.timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            raise SystemExit(f"SOURCE_DATE_EPOCH is {fixed!r}; it must be whole seconds since "
+                             f"1970") from None
+    else:
+        when = datetime.datetime.now()
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
 
 # Deliberate order. document.xml FIRST -- see guarantee 1.
 _FIXED = ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"]
@@ -49,18 +175,20 @@ def part_names(z):
     return out
 
 
+BOILERPLATE_NOTES = ("separator", "continuationSeparator", "continuationNotice")
+
+
 def paragraph_elements(root):
     """The `w:p` ELEMENTS a reader of the accepted document sees, in document order.
 
-    THREE THINGS THIS DELIBERATELY DROPS, each of which would otherwise corrupt a count:
     THREE THINGS THIS DELIBERATELY DROPS, each of which would otherwise corrupt a count:
 
     * `mc:Fallback` subtrees. A text box is stored twice -- a modern `mc:Choice` and a
       legacy `mc:Fallback` holding the SAME words -- so reading both counts every text
       box's content twice, which would inflate coverage and let a genuinely missing
       paragraph look present.
-    * separator and continuationSeparator notes. Word puts a boilerplate rule at the top
-      of every footnote area; they are not content and there is one per section.
+    * separator, continuationSeparator and continuationNotice notes: the rule above the
+      footnotes and the "continued" line, which Word supplies and no author wrote.
     * `w:delText`. Text deleted under tracked changes is not visible in the accepted
       document, so a checker that read it would report statistics the author has already
       removed. `tracked_changes()` counts them separately instead -- dropping them from
@@ -82,7 +210,7 @@ def paragraph_elements(root):
             if anc.tag == f"{MC}Fallback":
                 return True
             if (anc.tag in (f"{W}footnote", f"{W}endnote")
-                    and anc.get(f"{W}type") in ("separator", "continuationSeparator")):
+                    and anc.get(f"{W}type") in BOILERPLATE_NOTES):
                 return True
         return False
 
@@ -101,6 +229,52 @@ def paragraph_elements(root):
 # else builds. `w:lastRenderedPageBreak` is deliberately NOT here: it is Word's layout
 # cache, not the author's content, and it moves whenever the document is repaginated.
 SEPARATORS = {f"{W}br": "\n", f"{W}cr": "\n", f"{W}tab": "\t"}
+
+#: The Symbol font's own encoding. `w:sym` names a font and a code in it, and Insert >
+#: Symbol writes Greek letters and operators this way, so `alpha` or a minus sign would
+#: otherwise be missing from the text.
+_SYMBOL = dict(zip(range(0x41, 0x5B), "ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ"))
+_SYMBOL.update(zip(range(0x61, 0x7B), "αβχδεφγηιϕκλμνοπθρστυϖωξψζ"))
+_SYMBOL.update({0x2D: "−", 0xA2: "′", 0xA3: "≤", 0xA5: "∞", 0xAC: "←", 0xAE: "→", 0xB0: "°",
+                0xB1: "±", 0xB2: "″", 0xB3: "≥", 0xB4: "×", 0xB7: "•", 0xB8: "÷", 0xB9: "≠",
+                0xBA: "≡", 0xBB: "≈", 0xBC: "…", 0xC5: "⊕", 0xD6: "√", 0xD7: "⋅", 0xE5: "∑"})
+_SYMBOL.update({c: chr(c) for c in range(0x20, 0x40) if c not in (0x22, 0x24, 0x27, 0x2A, 0x2D)})
+#: A symbol of another font (Wingdings) is on the page and has no letter: one placeholder.
+UNKNOWN_SYMBOL = "\ufffd"
+
+
+def symbol_char(el):
+    """The ONE character a `w:sym` shows."""
+    try:
+        code = int(el.get(f"{W}char") or "", 16)
+    except ValueError:
+        return UNKNOWN_SYMBOL
+    low = code - 0xF000 if 0xF000 <= code <= 0xF0FF else code
+    if (el.get(f"{W}font") or "").strip().lower() == "symbol" and low < 0x100:
+        return _SYMBOL.get(low, UNKNOWN_SYMBOL)
+    if 0xE000 <= code <= 0xF8FF or code < 0x20 or 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
+        return UNKNOWN_SYMBOL
+    return chr(code)
+
+
+#: Elements inside a run, other than `w:t`, that each show one character.
+CHAR_TAGS = (*SEPARATORS, f"{W}noBreakHyphen", f"{W}sym")
+
+
+def char_of(el):
+    """The one character this run child shows, or None when it is no such element.
+
+    A non-breaking hyphen is how Word stores Ctrl+Shift+Hyphen, which authors also use for a
+    minus sign: dropped, `-.35` would read `.35`.
+    """
+    if el.tag in SEPARATORS:
+        return SEPARATORS[el.tag]
+    if el.tag == f"{W}noBreakHyphen":
+        return "\u2011"
+    if el.tag == f"{W}sym":
+        return symbol_char(el)
+    return None
+
 
 #: EVERY WAY WORD SPELLS "OFF" IN AN `ST_OnOff` ATTRIBUTE. The schema admits `0`/`1`,
 #: `false`/`true` AND `off`/`on`. Testing only the first two would read a character style
@@ -135,7 +309,7 @@ def paragraph_text(p):
     which is where an edit to them belongs.
     """
     out = []
-    for t in p.iter(f"{W}t", f"{W}br", f"{W}cr", f"{W}tab"):
+    for t in p.iter(f"{W}t", *CHAR_TAGS):
         nested = False
         for anc in t.iterancestors():
             if anc is p:
@@ -154,7 +328,7 @@ def paragraph_text(p):
         # lines, and `redline.paragraph_atoms`, which walks runs, then refuses every edit
         # there as "paragraph structure not understood".
         if not nested and (t.tag == f"{W}t" or t.getparent().tag == f"{W}r"):
-            out.append(t.text or "" if t.tag == f"{W}t" else SEPARATORS[t.tag])
+            out.append(t.text or "" if t.tag == f"{W}t" else char_of(t))
     return "".join(out)
 
 
@@ -187,8 +361,8 @@ def paragraph_runs(p):
         # `paragraph_text(p)`, and a run that skipped a `w:br` its sibling text counted
         # would put every later offset one character short — silently, and only in the 52
         # paragraphs of this pair that carry one.
-        text = "".join(c.text or "" if c.tag == f"{W}t" else SEPARATORS[c.tag]
-                       for c in r if c.tag in SEPARATORS or c.tag == f"{W}t")
+        text = "".join(c.text or "" if c.tag == f"{W}t" else char_of(c)
+                       for c in r if c.tag in CHAR_TAGS or c.tag == f"{W}t")
         if text:
             out.append((text, r.find(f"{W}rPr"), off))
             off += len(text)
@@ -207,14 +381,83 @@ def matches(text, find):
     occurrence, redline which resolves that number back to a character offset, and
     the merge step which decides whether two edits collide. A private copy in any of them is
     how the paragraph-universe defect happened the first time.
+
+    An empty `find` is nowhere; searching for it would never advance.
     """
     out, at = [], 0
+    if not find:
+        return out
     while True:
         j = text.find(find, at)
         if j < 0:
             return out
         out.append(j)
         at = j + len(find)
+
+
+#: Everything that is printed as a minus sign.
+MINUS_CHARS = "−–—‑-"
+_GROUP_LEFT = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})*,$")
+_GROUP_RIGHT = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})*$")
+
+
+def cuts_number(text, start, end):
+    """Does `text[start:end]` begin or end INSIDE a number, or leave its minus sign behind?
+
+    `N = 10` is inside `N = 100`, `.30` inside `-.30`, `1` inside `1,000`, `3` inside `3.5`:
+    each is a different value. A dash between two numbers (`299-308`) is a range, not a sign.
+    A comma counts as grouping only in a number written that way, so `BIF,25` is still a
+    whole piece of the CSV row `BIF,25,940`.
+    """
+    if start >= end:
+        return False
+    first, last, before = text[start], text[end - 1], text[:start]
+    if first.isdigit() or (first == "." and text[start + 1:start + 2].isdigit()):
+        if before[-1:].isdigit() or before[-1:] == "." and first.isdigit() and (
+                re.search(r"(?:^|[^\w.])\.$|\d\.$", before)):
+            return True
+        if before[-1:] and before[-1] in MINUS_CHARS and not re.search(
+                r"[\w)\].%]$", before[:-1]):
+            return True
+        if re.search(rf"[=<>≤≥(\[,;:]\s*[{MINUS_CHARS}]\s$", before):      # "r = - .30"
+            return True
+        if re.match(r"\d{3}(?!\d)", text[start:]) and _GROUP_LEFT.search(before):
+            return True
+    if last.isdigit():
+        after = text[end:]
+        if re.match(r"\d|\.\d|[eE][-+]?\d", after):
+            return True
+        if re.match(r",\d{3}(?!\d)", after) and _GROUP_RIGHT.search(text[:end]):
+            return True
+    return False
+
+
+def whole_matches(text, find):
+    """`matches`, without those that begin or end inside a number (`Table 3` in `Table 30`)."""
+    return [j for j in matches(text, find) if not cuts_number(text, j, j + len(find))]
+
+
+def quote_at(text, quote, start=0):
+    """Where `quote` stands in `text` at or after `start`, or -1: verbatim, and never as part
+    of another number. The one test for "does the source say this"."""
+    at = start
+    while quote:
+        j = text.find(quote, at)
+        if j < 0:
+            break
+        if not cuts_number(text, j, j + len(quote)):
+            return j
+        at = j + 1
+    return -1
+
+
+def cut_at_word(text, limit=200):
+    """The beginning of `text`, cut at a space. For quotes: one that ends inside a number
+    (`N = 1` of `N = 128`) is not found again by `quote_at`, which is right to refuse it."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit + 1]
+    return head.rsplit(None, 1)[0] if re.search(r"\s", head.strip()) else text[:limit]
 
 
 def occurrence_of(paras, i, find, at=None):
@@ -257,6 +500,8 @@ def resolve(paras, find, occurrence=1):
     universes came about; one of them counting paragraphs while another counted matches
     would be the same defect with a new face.
     """
+    if not find or occurrence < 1:
+        return None
     seen = 0
     for i, t in enumerate(paras):
         hits = matches(t, find)
@@ -353,7 +598,7 @@ class Anchors:
         The finding is COMMENTED, never corrected: the span its replacement was computed
         against is not there, so any `replace` is unappliable by construction, and a
         `block` anchored to a paragraph chosen by this function would insert text in a
-        place nobody chose. Both are dropped and `what` says the finding was moved, what
+        place nobody chose. These, and any `format`, are dropped and `what` says the finding was moved, what
         it was looking for, and why, so an author reading the comment can tell a located
         finding from a relocated one. A comment adds nothing to the text.
         """
@@ -361,13 +606,16 @@ class Anchors:
         if j is None:
             return None
         anchor = self._span(self.paras[j])
-        f = anchor_fields(self.paras, {"para": j, "find": anchor, "at": 0})
+        # Not offset 0: a paragraph may open with spaces or a tab, and the anchor does not.
+        f = anchor_fields(self.paras, {"para": j, "find": anchor,
+                                       "at": self.paras[j].find(anchor)})
         if f is None:
             return None
         wanted, asked = row.get("find"), row.get("para")
         row["find"] = anchor
         row["replace"] = None
         row["block"] = None
+        row["format"] = None                  # else the whole paragraph would be formatted
         # THE PARAGRAPH MOVES WITH THE ANCHOR. Emitters cite `r["para"]` in the edit's
         # `source_ref`, and `provenance.unquoted` OPENS the document and requires the quote
         # on the paragraph named, so the old index would refuse the very edit this
@@ -424,6 +672,49 @@ def tracked_changes(root):
     return len(root.findall(f".//{W}ins")), len(root.findall(f".//{W}del"))
 
 
+def elements(path):
+    """[(part name, `w:p` element)] for every paragraph of the document, in THE numbering.
+
+    The position in this list is the paragraph number every tool uses: `Doc(path).paras[i]`
+    is the text of `elements(path)[i][1]`. The body comes first, then footnotes, endnotes,
+    headers and footers.
+    """
+    with open_docx(path) as z:
+        return [(name, p) for name in part_names(z)
+                for p in paragraph_elements(read_part(z, name))]
+
+
+#: Parts that can hold words a reader sees and this tool does not read, and what they are.
+_UNREAD = (
+    (re.compile(r"^word/comments\.xml$"), "comments"),
+    (re.compile(r"^word/charts/chart[^/]*\.xml$"), "a chart's labels and values"),
+    (re.compile(r"^word/diagrams/data[^/]*\.xml$"), "a SmartArt drawing's text"),
+    (re.compile(r"^word/afchunk[^/]*$|^word/[^/]*\.(?:html?|mht|rtf|txt)$", re.I),
+     "an imported file shown in the text"),
+    (re.compile(r"^word/glossary/document\.xml$"), "building blocks (not shown in the text)"),
+)
+
+
+def _unread_parts(z):
+    """[(part, what it is, text pieces)] for the parts with text in them that nobody reads."""
+    out = []
+    for name in sorted(z.namelist()):
+        what = next((w for rx, w in _UNREAD if rx.match(name)), None)
+        if what is None:
+            continue
+        n = 1
+        if _is_xml(name):
+            try:
+                n = sum(1 for t in read_part(z, name).iter(
+                    f"{W}t", f"{A}t", "{http://schemas.openxmlformats.org/drawingml/2006/chart}v")
+                    if (t.text or "").strip())
+            except etree.XMLSyntaxError:
+                what += ", not readable"
+        if n:
+            out.append((name, what, n))
+    return out
+
+
 class Doc:
     """paras / parts / part_index run parallel; manifest explains how they were built."""
 
@@ -431,29 +722,25 @@ class Doc:
         self.path = path
         self.paras, self.parts, self.part_index = [], [], []
         self.manifest, self.ins, self.dele = [], 0, 0
-        z = zipfile.ZipFile(path)
-        present = set(part_names(z))
-        for name in part_names(z):
-            root = etree.fromstring(z.read(name))
-            n_ins, n_del = tracked_changes(root)
-            self.ins += n_ins
-            self.dele += n_del
-            texts = _visible_paragraphs(root)
-            for k, t in enumerate(texts):
-                self.paras.append(t)
-                self.parts.append(name)
-                self.part_index.append(k)
-            self.manifest.append({"part": name, "paragraphs": len(texts),
-                                  "non_empty": sum(1 for t in texts if t.strip()),
-                                  "insertions": n_ins, "deletions": n_del})
-        # Parts that exist in the package but carry no text still get a manifest line, so
-        # the report distinguishes "this document has no footnotes" from "footnotes were
-        # not read". Those are different facts and only one of them is reassuring.
-        for name in sorted(n for n in z.namelist()
-                           if re.match(r"^word/(footnotes|endnotes|comments)\.xml$", n)
-                           and n not in present):
-            self.manifest.append({"part": name, "paragraphs": 0, "non_empty": 0,
-                                  "insertions": 0, "deletions": 0})
+        #: [(part, what it is, text pieces)]: in the file, NOT in `paras`.
+        self.unread, self.equations = [], 0
+        with open_docx(path) as z:
+            for name in part_names(z):
+                root = read_part(z, name)
+                n_ins, n_del = tracked_changes(root)
+                self.ins += n_ins
+                self.dele += n_del
+                self.equations += sum(1 for m in root.iter(f"{M}oMath")
+                                      if any((t.text or "").strip() for t in m.iter(f"{M}t")))
+                texts = _visible_paragraphs(root)
+                for k, t in enumerate(texts):
+                    self.paras.append(t)
+                    self.parts.append(name)
+                    self.part_index.append(k)
+                self.manifest.append({"part": name, "paragraphs": len(texts),
+                                      "non_empty": sum(1 for t in texts if t.strip()),
+                                      "insertions": n_ins, "deletions": n_del})
+            self.unread = _unread_parts(z)
 
     def span(self, i):
         """(start, end) of the part containing paragraph i — the clamp for any window."""
@@ -470,6 +757,11 @@ class Doc:
             note = "   <- present but EMPTY" if not m["non_empty"] else ""
             out.append(f"  {m['part']:<24} paragraphs={m['paragraphs']:>5} "
                        f"non-empty={m['non_empty']:>5}{note}")
+        for name, what, n in self.unread:
+            out.append(f"  {name:<24} NOT READ: {what} ({n} piece(s) of text)")
+        if self.equations:
+            out.append(f"  NOT READ: the content of {self.equations} equation(s) made with "
+                       f"Word's equation editor")
         if self.ins or self.dele:
             out.append(f"  UNACCEPTED TRACKED CHANGES: {self.ins} insertion(s), "
                        f"{self.dele} deletion(s) — the text checked is the ACCEPTED "

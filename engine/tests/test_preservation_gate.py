@@ -3,6 +3,8 @@ import os
 import sys
 import zipfile
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.join(HERE, "..", "tools")
 sys.path.insert(0, TOOLS)
@@ -193,3 +195,97 @@ def test_a_lost_embedded_object_file_is_a_loss(tmp_path):
                 extra_files={"word/embeddings/Microsoft_Excel_Sheet1.xlsx": b"PK\x03\x04data"})
     out = build(str(tmp_path / "out.docx"), p("A chart follows."))
     assert preservation.check(src, out), "an embedded workbook is gone and the gate said OK"
+
+
+# ---------------------------------------------------------------- bindings and properties, not counts
+RNS = f'xmlns:r="{RT}"'
+LINK = lambda rid, text: f'<w:hyperlink {RNS} r:id="{rid}"><w:r><w:t>{text}</w:t></w:r></w:hyperlink>'     # noqa: E731
+LINKS = "".join(f'<Relationship Id="rId{n}" Type="{RT}/hyperlink" Target="https://osf.io/{n}" TargetMode="External"/>' for n in (8, 9))
+PIC = lambda rid: (f'<w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '     # noqa: E731
+                   f'{RNS} r:embed="{rid}"/></w:drawing></w:r></w:p>')
+PICS = "".join(f'<Relationship Id="rId{n}" Type="{RT}/image" Target="media/image{n}.png"/>' for n in (1, 2))
+MEDIA = {"word/media/image1.png": b"one", "word/media/image2.png": b"two"}
+STYLES = f'<w:styles xmlns:w="{W}"><w:style><w:rPr><w:sz w:val="24"/></w:rPr></w:style></w:styles>'
+NOTE = lambda n: f'<w:p><w:r><w:t>x</w:t><w:footnoteReference w:id="{n}"/></w:r></w:p>'                    # noqa: E731
+SECT = '<w:sectPr><w:pgMar w:left="{}" w:right="1440"/></w:sectPr>'
+RUN = "<w:p><w:r><w:rPr>{}</w:rPr><w:t>some words</w:t></w:r></w:p>"
+FIELD = '<w:p><w:fldSimple w:instr=" HYPERLINK &quot;https://osf.io/{}&quot; "><w:r><w:t>data</w:t></w:r></w:fldSimple></w:p>'
+MARK = '<w:p><w:bookmarkStart w:id="1" w:name="{}"/><w:r><w:t>Table 1</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>'
+CELL = '<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val="{}"/></w:tcPr>' + p("a") + "</w:tc></w:tr></w:tbl>"
+
+CHANGED = {
+    "two links exchange their addresses": ((f"<w:p>{LINK('rId8', 'data')}{LINK('rId9', 'code')}</w:p>", dict(rels=LINKS)),
+                                           (f"<w:p>{LINK('rId9', 'data')}{LINK('rId8', 'code')}</w:p>", dict(rels=LINKS))),
+    "two pictures change places": ((PIC("rId1") + PIC("rId2"), dict(rels=PICS, extra_files=MEDIA)),
+                                   (PIC("rId2") + PIC("rId1"), dict(rels=PICS, extra_files=MEDIA))),
+    "a picture's bytes": ((p("a") + PIC("rId1"), dict(rels=PICS, extra_files=MEDIA)),
+                          (p("a") + PIC("rId1"), dict(rels=PICS, extra_files={**MEDIA, "word/media/image1.png": b"other"}))),
+    "hidden text": ((RUN.format(""), {}), (RUN.format("<w:vanish/>"), {})),
+    "white text": ((RUN.format(""), {}), (RUN.format('<w:color w:val="FFFFFF"/>'), {})),
+    "font size": ((RUN.format('<w:sz w:val="24"/>'), {}), (RUN.format('<w:sz w:val="2"/>'), {})),
+    "a field's address": ((FIELD.format("a"), {}), (FIELD.format("b"), {})),
+    "heading level": (("<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>M</w:t></w:r></w:p>", {}),
+                      ("<w:p><w:pPr><w:pStyle w:val=\"Normal\"/></w:pPr><w:r><w:t>M</w:t></w:r></w:p>", {})),
+    "page margin": ((p("a") + SECT.format(1440), {}), (p("a") + SECT.format(0), {})),
+    "styles": ((p("a"), dict(extra_files={"word/styles.xml": STYLES})),
+               (p("a"), dict(extra_files={"word/styles.xml": STYLES.replace("24", "18")}))),
+    "bookmark name": ((MARK.format("table1"), {}), (MARK.format("table2"), {})),
+    "note references exchanged": ((NOTE(2) + NOTE(3), {}), (NOTE(3) + NOTE(2), {})),
+    "a cell's span": ((CELL.format(1), {}), (CELL.format(2), {})),
+    "a page break made a line break": (('<w:p><w:r><w:t>a</w:t><w:br w:type="page"/></w:r></w:p>', {}),
+                                       ("<w:p><w:r><w:t>a</w:t><w:br/></w:r></w:p>", {})),
+    "text inside the authors' own insertion": (
+        ('<w:p><w:ins w:id="1" w:author="A" w:date="d"><w:r><w:t>new words</w:t></w:r></w:ins></w:p>' + p("a"), {}),
+        ('<w:p><w:ins w:id="1" w:author="A" w:date="d"><w:r><w:t>other words</w:t></w:r></w:ins></w:p>' + p("a"), {})),
+    "a co-author's comment signed by another": ((p("a"), dict(comments=comment(1, "x"))),
+                                                (p("a"), dict(comments=comment(1, "x").replace("manuscript-verify", "B")))),
+}
+
+
+@pytest.mark.parametrize("name", CHANGED)
+def test_a_change_that_no_count_can_see_is_a_loss(tmp_path, name):
+    (a, ka), (b, kb) = CHANGED[name]
+    src, out = build(tmp_path / "a.docx", a, **ka), build(tmp_path / "b.docx", b, **kb)
+    assert preservation.check(src, out), name
+    assert preservation.check(src, src) == [], name
+
+
+def test_the_old_text_box_copy_is_the_authors_too(tmp_path):
+    box = ('<w:p><w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice>'
+           + p("box") + "</mc:Choice>{}</mc:AlternateContent></w:r></w:p>")
+    src = build(tmp_path / "a.docx", box.format("<mc:Fallback>" + p("box") + "</mc:Fallback>"))
+    assert preservation.check(src, build(tmp_path / "b.docx", box.format("")))
+
+
+def test_italic_switched_off_is_read_as_off(tmp_path):
+    """`off` is one of the ways to write it; it was counted as italic text."""
+    root = preservation.etree.fromstring(f'<w:p xmlns:w="{W}"><w:r><w:rPr><w:i w:val="off"/></w:rPr><w:t>abc</w:t></w:r></w:p>')
+    assert not preservation._formatting(root) and preservation._format_sequence(root) == [("abc", frozenset())]
+
+
+def test_recorded_changes_and_a_resave_are_no_loss(tmp_path):
+    """Every kind of revision this tool writes, and the marks Word adds by itself."""
+    rev = 'w:author="5-prose" w:date="2026-05-05T00:00:00Z"'
+    src = build(tmp_path / "a.docx", '<w:p w:rsidR="1"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr></w:p>' + RUN.format("") + p("gone")
+                + "<w:tbl><w:tr><w:tc>" + p("c") + "</w:tc></w:tr></w:tbl>" + SECT.format(0))
+    out = build(tmp_path / "b.docx",
+                f'<w:p w:rsidR="2"><w:pPr><w:pPrChange w:id="1" {rev}><w:pPr><w:pStyle w:val="Heading1"/></w:pPr></w:pPrChange></w:pPr></w:p>'
+                f'<w:p><w:r><w:t>some </w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:rPr><w:i/><w:rPrChange w:id="2" {rev}><w:rPr/></w:rPrChange></w:rPr>'
+                f"<w:t>words</w:t></w:r></w:p>"
+                f'<w:p><w:pPr><w:rPr><w:del w:id="3" {rev}/></w:rPr></w:pPr><w:del w:id="4" {rev}><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                f'<w:p><w:pPr><w:rPr><w:ins w:id="5" {rev}/></w:rPr></w:pPr><w:ins w:id="6" {rev}><w:r><w:t>new</w:t></w:r></w:ins></w:p>'
+                f'<w:tbl><w:tblPr/><w:tr><w:trPr><w:ins w:id="7" {rev}/></w:trPr><w:tc><w:p><w:pPr><w:rPr><w:ins w:id="10" {rev}/></w:rPr></w:pPr><w:ins w:id="8" {rev}><w:r><w:t>n</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>'
+                "<w:tbl><w:tr><w:tc>" + p("c") + "</w:tc></w:tr></w:tbl>"
+                f'<w:sectPr><w:pgMar w:left="1440" w:right="1440"/><w:sectPrChange w:id="9" {rev}>' + SECT.format(0) + "</w:sectPrChange></w:sectPr>")
+    assert preservation.check(src, out) == []
+
+
+def test_a_damaged_comments_part_is_a_sentence_and_not_a_crash(tmp_path):
+    src = build(tmp_path / "a.docx", p("a"), extra_files={"word/comments.xml": "<w:comments"})
+    assert any("could not be READ" in x and "comments" in x for x in preservation.check(src, src))
+
+
+def test_a_copy_that_is_no_word_file_is_a_loss(tmp_path):
+    src = build(tmp_path / "a.docx", p("a"))
+    (tmp_path / "b.docx").write_bytes(b"no zip")
+    assert any("could not be made" in x for x in preservation.check(src, str(tmp_path / "b.docx")))

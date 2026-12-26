@@ -403,3 +403,98 @@ def test_a_note_defining_a_column_the_table_lacks_has_that_definition_deleted(tm
     assert "CIL" in r["find"] and "CIH" in r["find"], r["find"]
     assert "N = sample size" not in r["find"], r["find"]
     assert r["replace"] == "", r["replace"]
+
+
+# ----------------------------------------------- one paragraph numbering, one image a slot
+def textbox(*texts):
+    return ("<w:p><w:r><w:drawing><w:txbxContent>" + "".join(p(t) for t in texts)
+            + "</w:txbxContent></w:drawing></w:r></w:p>")
+
+
+def test_a_table_after_a_text_box_has_the_index_every_other_tool_uses(tmp_path):
+    body = (p("Table 1. Descriptives") + textbox("In a box", "and more")
+            + tbl([["Scale", "M"], ["QAA", "14.54"]]) + p("Note. N = 5."))
+    _, ex, _ = run(tmp_path, body)
+    tb = ex.tables[0]
+    assert ex.paras[tb["first_para"]] == "Scale", (tb["first_para"], ex.paras)
+    assert [ex.paras[c[0]] for row in tb["cell_paras"] for c in row] == [
+        "Scale", "M", "QAA", "14.54"]
+    assert ex.paras[tb["note_para"]] == "Note. N = 5."
+
+
+def body_findings(F):
+    return [r["label"] for r in F.rows if r["check"] == "EXHIBIT-BODY-01"]
+
+
+def test_two_images_in_one_paragraph_carry_two_captions(tmp_path):
+    two = drawing().replace("</w:p>", "") + drawing().replace("<w:p>", "")
+    caps = p("Figure 1. A.") + p("Figure 2. B.")
+    assert body_findings(run(tmp_path, two + caps)[0]) == []
+    assert body_findings(run(tmp_path, drawing() + caps)[0]) == ["Figure 2"]
+    assert body_findings(run(tmp_path, two + caps + p("Figure 3. C."))[0]) == ["Figure 3"]
+
+
+def test_a_caption_shaped_header_is_not_a_caption(tmp_path):
+    body = p("Table 1. A") + tbl([["Scale", "M"], ["QAA", "14.54"]])
+    doc = build_docx(tmp_path / "h.docx", body, headers=[p("Table 1. A")])
+    F, ex = E.Findings(), E.read_exhibits(doc)
+    E.check_exhibits(ex, F)
+    assert F.rows == [], [r["what"] for r in F.rows]
+
+
+def test_a_table_this_reader_cannot_open_is_a_limit_and_not_a_missing_table(tmp_path):
+    grid = tbl([["Scale", "M"], ["QAA", "14.54"]])
+    boxed = "<w:p><w:r><w:drawing><w:txbxContent>" + p("x") + grid + \
+            "</w:txbxContent></w:drawing></w:r></w:p>"
+    nested = f"<w:tbl><w:tr><w:tc>{p('Table 1. A')}{grid}</w:tc></w:tr></w:tbl>"
+    for body in (p("Table 1. A") + boxed, p("Table 1. A") + drawing(), nested):
+        F, _, _ = run(tmp_path, body)
+        assert body_findings(F) == []
+        assert any("could not check 1 table caption" in n for n in F.notes), F.notes
+
+
+def test_a_duplicate_takes_a_number_above_all_in_use_and_says_so(tmp_path):
+    body = "".join(p(f"Table {n}") + p(t) + tbl([["a", "b"], ["1", "2"]])
+                   for n, t in ((1, "A"), (1, "B"), (3, "C"))) + p("See Table 4.")
+    F, ex, _ = run(tmp_path, body)
+    ren = [r for r in F.rows if r.get("replace")]
+    assert [r["replace"] for r in ren] == ["Table 5"], "the text already refers to Table 4"
+    assert "first number" not in ren[0]["option"]
+    cut = [r for r in F.rows if r.get("block")][0]
+    where = E.docxtext.resolve(ex.paras, cut["block"]["anchor"], cut["block"]["occurrence"])
+    assert where[0] == cut["para"], "the deletion must strike the duplicate, not the first"
+
+
+def test_lettered_exhibits_are_read(tmp_path):
+    grid = tbl([["Scale", "M"], ["QAA", "14.54"]])
+    F, ex, _ = run(tmp_path, p("Table S1. A") + grid + p("Table 2. B") + grid
+                   + p("Table S2. C") + p("End of text."))
+    assert ex.numbers() == [2, "S1", "S2"]
+    assert body_findings(F) == ["Table S2"]
+
+
+def test_a_source_caption_that_lost_its_table_must_still_be_declared(tmp_path):
+    src = build_docx(tmp_path / "s.docx", p("Table 1. A") + "".join(p(f"x{k}") for k in range(5))
+                     + tbl([["a", "b"], ["1", "2"]]))
+    new = build_docx(tmp_path / "n.docx", p("Nothing."))
+    F = E.Findings()
+    E.check_inventory(E.read_exhibits(src), E.read_exhibits(new), {"tables": []}, F)
+    assert [r["label"] for r in F.rows] == ["Table 1"]
+    assert any("1 table(s) in the source" in n for n in F.notes), F.notes
+    F = E.Findings()
+    E.check_inventory(E.read_exhibits(src), E.read_exhibits(new),
+                      {"tables": [{"source": "Table 1", "rebuild": "dropped", "reason": "cut"}]}, F)
+    assert F.rows == []
+
+
+# ------------------------------------------------------------------ a label inside a cell
+def test_a_bare_label_inside_a_cell_is_no_caption(tmp_path):
+    cell = f"<w:tc>{p('Spinner A')}{p('Table 1:')}{p('red')}</w:tc>"
+    design = f"<w:tbl><w:tr>{cell}{cell}</w:tr><w:tr>{cell}{cell}</w:tr></w:tbl>"
+    F, ex, _ = run(tmp_path, p("Table 1. Design") + design)
+    assert F.rows == [] and len(ex.captions) == 1
+
+
+def test_a_caption_in_the_first_row_of_its_own_table_still_counts(tmp_path):
+    _, ex, _ = run(tmp_path, tbl([["Table 1"], ["Scale"], ["14.54"]]))
+    assert [c["number"] for c in ex.captions] == [1]

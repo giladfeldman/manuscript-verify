@@ -9,8 +9,7 @@ Exit 0 when reject-all equals the base; 1 otherwise (first differing lines print
 """
 import re
 import sys
-import zipfile
-from lxml import etree
+from ours import docxtext
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 q = lambda t: f"{{{W}}}{t}"
@@ -46,9 +45,9 @@ def paragraphs(root, mode):
 
 def story_texts(path, mode):
     res = []
-    with zipfile.ZipFile(path) as z:
+    with docxtext.open_docx(path) as z:
         for n in sorted(x for x in z.namelist() if STORY.match(x)):
-            res += paragraphs(etree.fromstring(z.read(n)), mode)
+            res += paragraphs(docxtext.read_part(z, n), mode)
     return [t for t in res if t.strip()]
 
 

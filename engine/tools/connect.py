@@ -119,12 +119,12 @@ def effectcheck(doc, limit=600):
     out, count, undecided = [], {}, []
     for para, r in sorted(((x["para"], r) for g in got for x in g["paras"] for r in x["rows"]), key=lambda x: x[0]):
         s = r.get("status") or "UNKNOWN"
-        count[s] = count.get(s, 0) + 1
         flip, interval = str(r.get("decision_error")).upper() == "TRUE", r.get("ci_check_status") == "INCONSISTENT"
         at, find = place(doc.paras, r.get("raw_text") or "", [para])
         if s in ("PASS", "OK", "SKIP", "NOTE") and not flip and not interval:
-            if s == "NOTE":
-                undecided.append(f"para {para}: {find[:80]}")
+            count[s] = count.get(s, 0) + 1
+            if s in ("NOTE", "SKIP"):
+                undecided.append(f"para {para}: " + (find if len(find) < 130 else find[:40] + " ... " + find[-80:]))   # the numbers stand at the end of the sentence
             continue
         bits = [f"{k} {r[c]}" for k, c in (("printed p", "p_reported"), ("recomputed p", "p_computed"), ("printed effect", "effect_reported"),
                                            ("closest recomputed effect", "matched_value"), ("computed as", "matched_variant"),
@@ -133,7 +133,9 @@ def effectcheck(doc, limit=600):
                            "effectcheck recomputes a different value" if s in ("ERROR", "WARN") or flip else "effectcheck cannot reproduce the printed interval",
                            "The printed numbers do not fit together, or the design is not the one effectcheck assumed: compare them with the analysis output.",
                            f"effectcheck {got[0]['version']}, {s}: " + "; ".join(bits)))
-    return out, f"version {got[0]['version']} read {sum(count.values())} results in {len(todo)} paragraphs with statistics", undecided
+    open_, passed = count.get("NOTE", 0), count.get("SKIP", 0)
+    return out, f"version {got[0]['version']} recomputed {len(out) + sum(count.values()) - open_ - passed} results" + (
+        f", could not judge {open_}" if open_ else "") + (f" and passed over {passed}" if passed else "") + f" in {len(todo)} paragraphs with statistics", undecided
 
 
 # ---------------------------------------------------------------- the two Node libraries
@@ -228,7 +230,7 @@ def citelink(doc):
     for r in got["references"]:
         if not r["cited"]:
             para, find = place(doc.paras, r["raw"])
-            out.append(finding("CITE-XREF-01", "should", para, find[:120], "citelink finds no citation of this entry in the text",
+            out.append(finding("CITE-XREF-01", "should", para, docxtext.cut_at_word(find, 120), "citelink finds no citation of this entry in the text",
                                "An entry nobody cites is left over, or its citation is spelled differently.", f"citelink {version}: entry {r['raw'][:120]!r}"))
     return out, did, undecided
 
@@ -250,7 +252,7 @@ def referencecheck(doc):
         r, ret, eoc = refs["references"][g["n"]], g["ret"].get("retraction") or {}, g["eoc"]
         para, find = place(doc.paras, r["raw"])
         if ret.get("verdict") in ("flagged", "disputed"):
-            out.append(finding("CITE-RETRACTED-01", "must", para, find[:120],
+            out.append(finding("CITE-RETRACTED-01", "must", para, docxtext.cut_at_word(find, 120),
                                f"referencecheck: {ret.get('retractionType') or 'retraction'}" + (" (the sources disagree)" if ret["verdict"] == "disputed" else ""),
                                "A retracted or withdrawn work may only be cited as such: open the notice and decide.",
                                f"referencecheck {version}, {r['doi']}: {ret.get('retractionDate')}, notice {ret.get('retractionNoticeUrl')}, source {ret.get('source')}"))
@@ -258,13 +260,13 @@ def referencecheck(doc):
             silent += 1
             undecided.append(f"could not check {r['doi']} for retraction: {g['ret'].get('failed') or g['ret'].get('sourcesUnavailable')}")
         for i in eoc.get("issues") or []:
-            out.append(finding("CITE-RETRACTED-01", "should", para, find[:120], "referencecheck: expression of concern", "Open the notice and decide whether the citation can stand.",
+            out.append(finding("CITE-RETRACTED-01", "should", para, docxtext.cut_at_word(find, 120), "referencecheck: expression of concern", "Open the notice and decide whether the citation can stand.",
                                f"referencecheck {version}, {r['doi']}: {i.get('description')}"))
         if eoc.get("failed") or eoc.get("complete") is False:
             undecided.append(f"could not check {r['doi']} for an expression of concern: {eoc.get('failed') or eoc.get('sourcesUnavailable')}")
-    if silent == len(with_doi):
+    if silent == len(with_doi) and not out:   # with something found, that is passed on, and what stayed open is named below
         raise NotRun("no source answered for any DOI: " + undecided[-1][:200])
-    return out, f"version {version} looked up {len(with_doi)} DOIs of {len(refs['references'])} reference entries; no answer for {silent}", undecided
+    return out, f"version {version} looked up {len(with_doi)} DOIs of {len(refs['references'])} reference entries; no answer about a retraction for {silent}", undecided
 
 
 def main(tool, argv=None):

@@ -37,10 +37,9 @@ Usage:
     python exhibits.py --doc M.docx [--source ORIGINAL.docx --inventory inv.yaml]
                        [--json out.json] [--max-findings N]
 """
-import argparse, json, os, re, sys, zipfile
+import argparse, json, os, re, sys
 from collections import Counter
 
-from lxml import etree
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -53,7 +52,7 @@ import provenance                                                # noqa: E402
 # THE SAME CAPTION TEST COHERENCE USES, imported rather than rewritten. Two caption
 # detectors would drift, and the day they disagree one tool reports a caption the other
 # says is a cross-reference — with no way for a reader to tell which is right.
-from coherence import caption_number                               # noqa: E402
+from coherence import XREF_RE, Xref, caption_label, normalise       # noqa: E402
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
@@ -87,6 +86,9 @@ class Findings:
         # not one the author can follow once the comment is exported or pasted.
         self.document = document or "this document"
         self.rows, self.checked, self.notes = [], Counter(), []
+        # Explanations that take nothing away from the result, kept apart from `notes`,
+        # which the coverage report reads as things NOT established.
+        self.remarks = []
         # WHERE each check found its candidates — see `examined.py`.
         self.examined = examined.Examined()
 
@@ -135,6 +137,15 @@ class Findings:
     def note(self, msg):
         self.notes.append(msg)
 
+    def remark(self, msg):
+        self.remarks.append(msg)
+
+
+def _order(number):
+    """Sort key for an exhibit number: 3 before 12, and `S2` after the plain numbers."""
+    m = re.fullmatch(r"([A-Z]*)(\d+)", str(number))
+    return (m.group(1), int(m.group(2))) if m else (str(number), 0)
+
 
 class Exhibits:
     """Paragraphs, plus the table structure that runs alongside them.
@@ -143,14 +154,21 @@ class Exhibits:
     project uses, so a finding here and a finding in coherence.py name the same place.
     """
 
-    def __init__(self, path, paras, tables, captions, figure_at=None):
+    def __init__(self, path, paras, tables, captions, figure_at=None, unread=None):
         self.path, self.paras, self.tables, self.captions = path, paras, tables, captions
         # {paragraph index: how many images it holds}. A FIGURE'S BODY.
         self.figure_at = figure_at or {}
+        # [(first, last paragraph)] of the tables this reader does not turn into rows: one
+        # in a text box, or nested in a layout table's cell.
+        self.unread_tables = unread or []
 
     def numbers(self, kind="Table"):
-        return sorted({t["number"] for t in self.tables
-                       if t["number"] is not None and t["kind"] == kind})
+        """Every number the document CAPTIONS. Read from the captions, not from the tables
+        a caption could be matched to: a caption that lost its table is exactly the exhibit
+        an inventory has to account for."""
+        return sorted({c["number"] for c in self.captions if c["kind"] == kind}
+                      | {t["number"] for t in self.tables
+                         if t["number"] is not None and t["kind"] == kind}, key=_order)
 
 
 def _cells(tr):
@@ -183,6 +201,11 @@ def _cell_paras(tbl, first_para):
     return out if n == len(tbl.findall(f".//{W}p")) else None
 
 
+def _document(path):
+    with docxtext.open_docx(path) as z:
+        return docxtext.read_part(z, "word/document.xml")
+
+
 def read_exhibits(path):
     """Every table in document.xml, with the paragraph index it begins at.
 
@@ -191,12 +214,18 @@ def read_exhibits(path):
     paragraphs by docxtext, as it always was, but it is not one of these rows.
     """
     doc = docxtext.Doc(path)
-    root = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+    root = _document(path)
     # The same subtrees docxtext drops, dropped here too — otherwise the paragraph index
     # this returns is not the index every other tool means by it.
     for fb in root.findall(f".//{MC}Fallback"):
         fb.getparent().remove(fb)
     body = root.find(f"{W}body")
+    # EACH PARAGRAPH CARRIES ITS OWN INDEX, from docxtext's enumeration. Counting along the
+    # walk below gave a paragraph hosting a text box one place although docxtext also lists
+    # the paragraphs inside the box, so every table after a text box was numbered too low.
+    # The attribute lives in this private copy of the tree and is never written out.
+    for i, p_el in enumerate(docxtext.paragraph_elements(root)):
+        p_el.set("index", str(i))
 
     def structural(parent):
         """The body's children, LOOKING THROUGH a content control.
@@ -212,16 +241,22 @@ def read_exhibits(path):
             if el.tag == f"{W}sdt":
                 content = el.find(f"{W}sdtContent")
                 yield from structural(content)
+            elif el.tag == f"{W}customXml":
+                yield from structural(el)
             else:
                 yield el
 
-    tables, idx = [], 0
+    tables, idx, read = [], 0, []
     for el in structural(body):
+        inner = el.findall(f".//{W}p")
         if el.tag == f"{W}p":
-            idx += 1
+            idx = int(el.get("index")) + 1 + len(inner)
             continue
-        n_p = len(el.findall(f".//{W}p"))
+        n_p = len(inner)
+        if inner:
+            idx = int(inner[0].get("index"))
         if el.tag == f"{W}tbl":
+            read.append(el)
             rows = [_cells(tr) for tr in el.findall(f"{W}tr")]
             # A CELL WITH NO TEXT IS NOT A CELL WITH NO CONTENT. A supplementary may wrap
             # every code screenshot in a table, so a rule that reads only w:t calls correct
@@ -238,6 +273,12 @@ def read_exhibits(path):
                            "kind": "Table", "note": None})
         idx += n_p
 
+    unread = []
+    for el in root.iter(f"{W}tbl"):
+        at = [int(p_el.get("index")) for p_el in el.iter(f"{W}p")]
+        if at and not any(el is r for r in read):
+            unread.append((at[0], at[-1]))
+
     # WHERE THE IMAGES ARE, per paragraph. A figure's body is a `w:drawing` (or a legacy
     # `w:pict`, or an embedded `w:object`); without this, a dropped plot with its caption
     # intact would pass. Indices are docxtext's, so they mean what every other tool means.
@@ -247,13 +288,31 @@ def read_exhibits(path):
         if n:
             figure_at[i] = n
 
+    # A NUMBER ALONE IN A CELL IS A LABEL OF THAT CELL. A design table can describe what
+    # participants saw as "Table 1:", and nobody captions an exhibit there. A caption that
+    # opens a cell in the first row of its own table still counts, and so does one with a title.
+    inside = set()
+    for tb in tables:
+        first = {cell[0] for cell in (tb["cell_paras"] or [[]])[0] if cell}
+        if tb["cell_paras"]:
+            inside |= set(range(tb["first_para"], tb["first_para"] + tb["n_paras"])) - first
+
     captions = []
     for i, t in enumerate(doc.paras):
+        if i in inside and re.fullmatch(r"\s*(?:Table|Figure)\s+S?\d+\s*[.:]?\s*", t):
+            continue
+        # A RUNNING HEADER OR A FOOTNOTE THAT READS LIKE A CAPTION IS NOT ONE. Tables and
+        # images are read from the document part only, so a caption from another part could
+        # never have a body here.
+        if doc.parts[i] != "word/document.xml":
+            continue
         s = t.strip()
         for kind in ("Table", "Figure"):
-            n = caption_number(kind, s)
-            if n is not None:
-                captions.append({"para": i, "kind": kind, "number": n, "text": s})
+            lab = caption_label(kind, normalise(s))
+            if lab is not None:
+                # An int for a plain number, `"S1"` for a lettered one.
+                captions.append({"para": i, "kind": kind, "text": s,
+                                 "number": f"{lab[0]}{lab[1]}" if lab[0] else lab[1]})
                 break
 
     by_para = {c["para"]: c for c in captions}
@@ -291,7 +350,7 @@ def read_exhibits(path):
                 # A note written as the table's own last row is a paragraph INSIDE the
                 # table's span; the anchor resolves there.
                 tb["note_para"] = None
-    return Exhibits(path, doc.paras, tables, captions, figure_at)
+    return Exhibits(path, doc.paras, tables, captions, figure_at, unread)
 
 
 def _nonempty_back(paras, start, n):
@@ -339,7 +398,15 @@ def check_exhibits(ex, F):
     # `max(used) + 1` recomputed per group is the SAME number for every group of a kind, so
     # an author accepting two proposals would get two exhibits under one number.
     handed_out = {}
-    for (kind, num), group in sorted(seen.items()):
+    # A NUMBER THE TEXT ALREADY REFERS TO IS NOT FREE, captioned or not: a caption moved onto
+    # it would answer a cross-reference that means something else.
+    cited = {}
+    for t in map(normalise, ex.paras):
+        for m in XREF_RE.finditer(t):
+            for (k, pre, n), _sure in Xref(0, t, m).keys():
+                if n < 1000:
+                    cited.setdefault((k, pre), set()).add(n)
+    for (kind, num), group in sorted(seen.items(), key=lambda kv: (kv[0][0], _order(kv[0][1]))):
         F.ran("EXHIBIT-DUPNUM-01", para=group[0]["para"])
         # WHAT WAS ESTABLISHED IS THE COUNT, NOT THE CAUSE. Two captions bearing one number
         # is either two exhibits sharing it or one exhibit captioned twice. Both readings
@@ -347,10 +414,19 @@ def check_exhibits(ex, F):
         # ONE REPAIR PER DUPLICATE, NOT ONE PER NUMBER: with three captions reading
         # "Table 33", one renumbering would leave two. Each duplicate is its own decision
         # and gets its OWN `choice` group.
-        used = sorted(n for (k, n) in seen if k == kind)
-        taken = handed_out.setdefault(kind, [])
+        #
+        # ABOVE EVERY NUMBER IN USE, NOT THE SMALLEST GAP. With captions 1, 1, 3 the number 2
+        # is free, but whether the repeated caption belongs there is the author's to say, and
+        # two duplicates must never be sent to one gap.
+        prefix = _order(num)[0]
+        used = sorted(_order(n)[1] for (k, n) in seen if k == kind and _order(n)[0] == prefix)
+        named = cited.get((kind, prefix), set())
+        taken = handed_out.setdefault((kind, prefix), [])
         for dup in group[1:]:
-            free = max(used + taken) + 1
+            top = max(used + taken)
+            free = top + 1
+            while free in named:
+                free += 1
             taken.append(free)
             gid = f"EXHIBIT-DUPNUM-01:{kind}-{num}@{dup['para']}"
             common = dict(
@@ -367,7 +443,7 @@ def check_exhibits(ex, F):
                                      if g["para"] + 1 < len(ex.paras)),
                 verify=f"Accept the one that matches what happened, and reject the other. "
                        f"If these are two different exhibits, take the renumbering — and "
-                       f"note that {kind} {free} places it after every exhibit currently "
+                       f"note that {kind} {prefix}{free} places it after every exhibit currently "
                        f"numbered, which is unambiguous but not in reading order; "
                        f"renumbering in sequence would move every later {kind.lower()} as "
                        f"well. If one exhibit was captioned twice, take the deletion."
@@ -376,41 +452,45 @@ def check_exhibits(ex, F):
                           f"every one of them or a duplicate remains."
                           if len(group) > 2 else ""),
                 source="document", source_ref=f"{F.document}:para {dup['para']}",
-                source_quote=f"{kind} {num}", choice=gid)
+                source_quote=docxtext.cut_at_word(dup["text"], 120), choice=gid)
             # (A) TWO EXHIBITS SHARE ONE NUMBER -> the later one takes an unused number.
-            #
-            # Only the first of them takes "the first number no caption uses"; the comment
-            # of the second and later ones must not claim that.
+            printed = re.match(rf"{kind}\s+", dup["text"]).group(0)
             F.add("EXHIBIT-DUPNUM-01", "must",
                   option=f"these are two different {kind.lower()}s: renumber this one "
-                         f"{kind} {free}, "
-                         + ("the first number no caption uses" if len(taken) == 1 else
-                            f"a number no caption uses and no other renumbering proposed "
-                            f"here takes"),
-                  find=f"{kind} {num}", replace=f"{kind} {free}",
+                         f"{kind} {prefix}{free}, a number above every {kind.lower()} "
+                         f"caption here and that nothing in the text refers to",
+                  # THE LABEL AS PRINTED, which may hold a no-break space.
+                  find=f"{printed}{num}", replace=f"{printed}{prefix}{free}",
+                  at=ex.paras[dup["para"]].find(dup["text"]),
                   # THE NUMBER IS COMPUTED, so it is in neither the text replaced nor the
                   # quote, and `provenance.problems` refuses a value it cannot find in its
                   # own evidence. It is the caption CENSUS that determines it, and saying
                   # so names the value rather than the category — what that gate requires.
-                  derivation=f"{free} is one more than {max(used + taken[:-1])}, which is "
-                             f"the highest number any {kind.lower()} caption in this "
-                             f"document uses ({', '.join(str(x) for x in used[:12])}"
+                  derivation=f"{free} is the next number above {top}, which is the highest "
+                             f"any {kind.lower()} caption in this document uses "
+                             f"({', '.join(f'{prefix}{x}' for x in used[:12])}"
                              f"{'…' if len(used) > 12 else ''})"
                              + (f" together with the {len(taken) - 1} number(s) this run "
                                 f"has already proposed for other duplicate "
                                 f"{kind.lower()}s here "
-                                f"({', '.join(str(x) for x in taken[:-1])}) — each "
+                                f"({', '.join(f'{prefix}{x}' for x in taken[:-1])}) — each "
                                 f"duplicate takes its OWN free number, or accepting two "
                                 f"of these renumberings would recreate the duplicate"
                                 if len(taken) > 1 else "")
+                             + (", passing over any number the text already refers to"
+                                if free != top + 1 else "")
                              + ", so no cross-reference can already point at it",
                   **common)
             # (B) ONE EXHIBIT WAS CAPTIONED TWICE -> this caption goes. A tracked deletion
             # removes nothing: rejecting it returns the paragraph.
             F.add("EXHIBIT-DUPNUM-01", "must",
                   option=f"one {kind.lower()} was captioned twice: delete this caption",
-                  find=dup["text"][:120],
-                  block={"op": "delete", "anchor": dup["text"][:120]}, **common)
+                  find=docxtext.cut_at_word(dup["text"], 120), at=ex.paras[dup["para"]].find(dup["text"]),
+                  # WHICH MATCH. Two captions reading `Table 33` are one string, and without
+                  # its occurrence the deletion struck the FIRST caption, the one to keep.
+                  block={"op": "delete", "anchor": docxtext.cut_at_word(dup["text"], 120),
+                         "occurrence": docxtext.occurrence_of(
+                             ex.paras, dup["para"], docxtext.cut_at_word(dup["text"], 120))}, **common)
 
     satisfied = set()
     for tb in ex.tables:
@@ -449,16 +529,20 @@ def check_exhibits(ex, F):
     slots = sorted([i for i, n in ex.figure_at.items() for _ in range(n)]
                    + [t["first_para"] for t in ex.tables for _ in range(t["drawings"])])
     fig_caps = [c for c in ex.captions if c["kind"] == "Figure"]
+    # AN IMAGE IS ONE PLACE IN `slots`, NOT ONE PARAGRAPH: two images side by side share a
+    # paragraph and still carry two captions.
     used, has_body = set(), set()
     for c in fig_caps:
-        after = [s for s in slots if s not in used and c["para"] <= s <= c["para"] + AFTER]
-        before = [s for s in slots
-                  if s not in used and c["para"] - BEFORE <= s < c["para"]]
+        after = [j for j, s in enumerate(slots)
+                 if j not in used and c["para"] <= s <= c["para"] + AFTER]
+        before = [j for j, s in enumerate(slots)
+                  if j not in used and c["para"] - BEFORE <= s < c["para"]]
         pick = after[0] if after else (before[-1] if before else None)
         if pick is not None:
             used.add(pick)
             has_body.add(id(c))
 
+    unsure = []
     for c in ex.captions:
         F.ran("EXHIBIT-BODY-01", para=c["para"])
         if c["kind"] == "Figure":
@@ -480,6 +564,14 @@ def check_exhibits(ex, F):
             continue
         if c["para"] in satisfied:
             continue
+        # SOMETHING IS THERE, IN A FORM THIS READER DOES NOT OPEN: a table pasted as an
+        # image, inside a text box or nested in a layout table. The reader is not sent to
+        # nothing, so this is not the defect, and it was not checked either.
+        lo, hi = c["para"] - BEFORE, c["para"] + AFTER
+        if (any(first <= hi and last >= lo for first, last in ex.unread_tables)
+                or any(j not in used and lo <= s <= hi for j, s in enumerate(slots))):
+            unsure.append(c)
+            continue
         F.add("EXHIBIT-BODY-01", "must", c["para"], c["text"],
               f"{c['kind']} {c['number']} is captioned but there is no table under it",
               "A caption with no body passes every check that reads text: the "
@@ -491,6 +583,13 @@ def check_exhibits(ex, F):
               "Open the document at this caption. Either the table was lost in a "
               "conversion, or the caption belongs to a figure.",
               label=f"{c['kind']} {c['number']}", find=c["text"], replace=None)
+
+    if unsure:
+        F.note(f"EXHIBIT-BODY-01 could not check {len(unsure)} table caption(s) for a body: "
+               f"an image, a text box or a nested table stands there, and its content was "
+               f"not read as a table: "
+               + ", ".join(f"{c['kind']} {c['number']} (para {c['para']})"
+                           for c in unsure[:8]) + ("; ..." if len(unsure) > 8 else ""))
 
     for tb in ex.tables:
         label = f"Table {tb['number']}" if tb["number"] else "an uncaptioned table"
@@ -624,6 +723,11 @@ def check_inventory(src, new, inventory, F):
                "every other gate in this pipeline.")
         return
     items = inventory.get("tables") or []
+    loose = sum(1 for t in src.tables if t["number"] is None)
+    if loose:
+        F.note(f"INVENTORY-MAP-01: {loose} table(s) in the source carry no caption this check "
+               f"could match, so no inventory entry can name them and nothing here says "
+               f"whether the rebuild kept them.")
     declared = {str(i.get("source", "")).strip(): i for i in items}
     new_labels = {f"{c['kind']} {c['number']}" for c in new.captions}
 
@@ -700,8 +804,8 @@ def main():
                  "document; with nothing to map from, the check would only confirm that "
                  "the entries you wrote name exhibits that exist.")
     else:
-        F.note("no --source and no --inventory: stage 2d did not run. Nothing here says "
-               "whether this document still contains the exhibits it was built from.")
+        F.remark("no --source and no --inventory: stage 2d did not run. Nothing here says "
+                 "whether this document still contains the exhibits it was built from.")
 
     print(f"document : {a.doc}")
     n_tab = sum(1 for c in ex.captions if c["kind"] == "Table")
@@ -726,6 +830,10 @@ def main():
         print(f"\nLIMITS OF THIS RUN ({len(F.notes)}):")
         for n in F.notes:
             print(f"  ! {n}")
+    if F.remarks:
+        print(f"\nNOTES ({len(F.remarks)}):")
+        for n in F.remarks:
+            print(f"  - {n}")
     for r in F.rows:
         print(f"\n[{r['severity'].upper():<6}] {r['check']}  para {r['para']}  "
               f"[{r['label']}]")
@@ -765,7 +873,7 @@ def main():
         # A GROUP THAT LOST A MEMBER STOPS BEING A CHOICE, TOGETHER. Otherwise the
         # survivor's comment offers a choice with one option nowhere in the document.
         for g in provenance.close_broken_choices(edits):
-            F.note(f"`choice` group {g} lost a member before it could be shipped, "
+            F.remark(f"`choice` group {g} lost a member before it could be shipped, "
                    f"so its remaining repair travels alone rather than as a choice.")
         # THE PROVENANCE GATE RUNS HERE TOO. Until this stage could ship a change it had
         # nothing to check; now that it writes renumberings and deletions, an unsourced one
@@ -796,6 +904,7 @@ def main():
         json.dump({"document": a.doc, "checks": list(ALL_CHECKS),
                    "candidates": dict(F.checked),
                    "examined_paras": F.examined.payload(), "limits": F.notes,
+                   "notes": F.remarks,
                    # `cell_paras` is excluded with `rows` for the same reason: it is
                    # per-cell machinery for `tablecells.py`, and 979 paragraph indices in
                    # a report nobody reads is not evidence. Stage 7's stored baselines

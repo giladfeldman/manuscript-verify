@@ -129,8 +129,8 @@ def run(tmp_path, monkeypatch, capsys):
             s["reads"] = [{"name": f"r{n + 1}", "pid": 0, "model": "opus", "kind": k} for n, k in enumerate(kinds)]
             s.update(wanted=len(kinds), wanted_plain=2)
             json.dump(s, open(p, "w"))
-            opens = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": "01-manuscript/main.txt"}}]}},
-                     {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": "x"}]}}, {"type": "result", "result": "done"}]
+            opens = [e for f in s["files"] for e in ({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f["text"], "name": "Read", "input": {"file_path": f["text"]}}]}},
+                                                     {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f["text"], "content": "x"}]}})] + [{"type": "result", "result": "done"}]
             for n, st in enumerate(statuses, 1):   # the first read has every finding, the others found nothing
                 d = os.path.join(s["root"], f"r{n}")
                 os.makedirs(os.path.join(d, "work"))
@@ -275,7 +275,7 @@ def deliver(run, *body):
     run.start(ODDS)
     assert run.build({"confirmed": ["R1-001"]}, DONE)[0] == 0
     c = docx(run.tmp / "main-AI.docx", *body)
-    return I.check_copies(run.out, [c])
+    return I.check_copies(run.out, {c: {}})
 
 
 GOOD = ["We recruited 100 people.", change("The mean was 5.27 and the odds were ", "1.19", "1.31", "."), change("F(1, 210) = 98.31, \u03b72 = .32, ", "95% CI [.22, .41]", "90% CI [.24, .40]", ".")]
@@ -461,7 +461,7 @@ def test_the_authors_own_open_changes_do_not_hide_a_copy(run):
     mine = change("We recruited ", "90", "100", " people.")
     docx(os.path.join(pk, files[0]["docx"]), mine, "The mean was 5.27 and the odds were 1.19.", "F(1, 210) = 98.31, \u03b72 = .32, 95% CI [.22, .41].")
     bad = docx(run.tmp / "c-AI.docx", mine, GOOD[1], change("F(1, 210) = 98.31, \u03b72 = .32, ", "95%", "90%", " CI [.22, .41]."))
-    errs = I.check_copies(run.out, [bad])
+    errs = I.check_copies(run.out, {bad: {}})
     assert any("not the 90% interval" in e for e in errs) and not any("not a copy" in e for e in errs)
 
 
@@ -499,9 +499,9 @@ def test_a_sheet_answers_its_pictures_except_those_answered_alone(run):   # a su
     it = yaml.safe_load(open(p, encoding="utf-8"))
     it["figures"] = figs
     R.dump(it, p)
-    rc, out = run.build({"confirmed": ["R1-001"]}, {**DONE, "figures": {"sheet-1": {"looked": "x"}, "G-main-3": {"blocked": "unreadable"}}})
+    rc, out = run.build({"confirmed": ["R1-001"]}, {**DONE, "figures": {"sheet-1": {"looked": "bars against Table 1"}, "G-main-3": {"blocked": "unreadable"}}})
     assert rc == 1 and "G-main-6: nobody" in out and "G-main-2: nobody" not in out
-    rc, out = run.build({"confirmed": ["R1-001"]}, {**DONE, "figures": {"sheet-1": {"looked": "x"}, "G-main-3": {"blocked": "unreadable"}, "G-main-6, G-main-7": {"looked": "y"}}})
+    rc, out = run.build({"confirmed": ["R1-001"]}, {**DONE, "figures": {"sheet-1": {"looked": "bars against Table 1"}, "G-main-3": {"blocked": "unreadable"}, "G-main-6, G-main-7": {"looked": "line against Table 2"}}})
     assert rc == 0 and "opened and compared 7" in run.final()["coverage"]["block"]
 
 
@@ -551,7 +551,7 @@ def test_a_reply_letter_copy_is_recognised(run):
     assert run.go(R, "prepare", "--main", run.tmp / "main.docx", "--reply", rep, "--no-target", "none")[0] == 0
     R.dump({"findings": []}, os.path.join(run.out, "FINDINGS-FINAL.yaml"))
     c = docx(run.tmp / "reply-AI.docx", "We thank the reviewers.", change("We changed Table ", "2", "3", "."), "Sincerely, the authors.")
-    assert I.check_copies(run.out, [c]) == []
+    assert I.check_copies(run.out, {c: {}}) == []
 
 
 # ---------------------------------------------------------------- the connected tools
@@ -617,7 +617,7 @@ def test_italics_left_to_your_edit_are_looked_for(run, italic):
     i = "<w:rPr><w:i/></w:rPr>" if italic else ""
     last = ('<w:p><w:del w:id="1"><w:r><w:delText xml:space="preserve">F(1, 210) = 98.31, \u03b72 = .32, 95% CI [.22, .41].</w:delText></w:r></w:del>'
             f'<w:ins w:id="2"><w:r>{i}<w:t xml:space="preserve">F</w:t></w:r><w:r><w:t xml:space="preserve">(1, 210) = 98.31, \u03b72 = .32, 90% CI [.24, .40].</w:t></w:r></w:ins></w:p>')
-    errs = I.check_copies(run.out, [docx(run.tmp / "m-AI.docx", *GOOD[:2], last)])
+    errs = I.check_copies(run.out, {docx(run.tmp / "m-AI.docx", *GOOD[:2], last): {}})
     assert (not any("italic" in e for e in errs)) == italic, errs
 
 
@@ -645,3 +645,244 @@ def test_charts_and_old_pictures_are_not_silently_missing(run, body, figures, un
     assert run.go(I, "make")[0] == 0
     it = yaml.safe_load(open(os.path.join(run.out, "items.yaml"), encoding="utf-8"))
     assert (len(it["figures"]), len(it["not_run"])) == (figures, unseen), it["not_run"]
+
+
+# ---------------------------------------------------------------- audit of version 1.0.0
+def put(run, **what):
+    """items.yaml as the programs would have left it."""
+    p = os.path.join(run.out, "items.yaml")
+    it = yaml.safe_load(open(p, encoding="utf-8"))
+    it.update(what)
+    R.dump(it, p)
+
+
+LIMIT = {"id": "L-main-coherence-1", "doc": "main", "by": "coherence", "why": "3 tables could not be read"}
+
+
+@pytest.mark.parametrize("answer,ok,says", [
+    (None, False, "nobody decided"), ({"looked": True}, False, "needs words"), ({"blocked": "-"}, False, "needs words"),
+    ({"looked": "compared the three tables with out.txt by hand"}, True, "says it looked itself"), ({"blocked": "the tables are pictures"}, True, "NOT CHECKED: main-coherence-1"), ({"finding": "R1-001"}, True, "A finding deals with it")])
+def test_what_a_program_could_not_settle_is_answered_for(run, answer, ok, says):
+    run.start(ODDS)
+    put(run, limits=[LIMIT])
+    rc, out = run.build({"confirmed": ["R1-001"]}, {**DONE, **({"limits": {LIMIT["id"]: answer}} if answer else {})})
+    assert (rc == 0) == ok, out
+    assert says in (run.final()["coverage"]["block"] if ok else out)
+    if ok:
+        assert ("at most PARTIAL" in out) == ("blocked" in answer)
+
+
+ROW = {"check": "COH-N-01", "severity": "must", "para": 1, "find": "x", "what": "w", "why": "y", "evidence": "e"}
+WHOLE = {"findings": [], "candidates": {}, "limits": []}
+
+
+@pytest.mark.parametrize("result,ok", [(WHOLE, True), ({**WHOLE, "findings": [ROW]}, True), ('{"findings": [', False), ({"findings": []}, False), ({**WHOLE, "findings": None}, False),
+                                       ({**WHOLE, "findings": [{"check": "COH-N-01"}]}, False), ([], False), (None, False)])
+def test_half_a_result_is_no_result(tmp_path, result, ok):
+    p = tmp_path / "c.json"
+    if result is not None:
+        p.write_text(result if isinstance(result, str) else json.dumps(result), encoding="utf-8")
+    d, why = I.readable(str(p), "coherence")
+    assert (d is not None) == ok and bool(why) != ok
+
+
+@pytest.mark.parametrize("code,ran", [("0", True), ("1", False), ("3", False)])
+def test_a_checker_that_ends_in_an_error_did_not_run(tmp_path, monkeypatch, code, ran):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    prog = FAKE.replace('{"findings": []}', '{"findings": [], "candidates": {}, "limits": [], "links": []}').replace("NAME", "") + f"\nsys.exit({code})\n"
+    for name in I.CHECKERS:
+        (tools / f"{name}.py").write_text(prog, encoding="utf-8")
+    monkeypatch.setattr(I.R, "ENGINE", str(tools))
+    real = I.R.config.get
+    monkeypatch.setattr(I.R.config, "get", lambda k: list(I.CONNECTED) if k == "skip" else real(k))
+    docx(tmp_path / "m.docx", "Text")
+    got = I.run_checkers(str(tmp_path / "out"), str(tmp_path), [{"role": "main", "name": "m", "docx": "m.docx"}], True)
+    assert {c["checker"] for c in got} == set(I.CHECKERS) and "tablecells" in I.CHECKERS
+    assert all(c["ran"] == ran for c in got), got
+
+
+def test_a_checker_that_hangs_is_stopped_with_what_it_started(tmp_path, monkeypatch):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    child = f"import subprocess, sys, time\np = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'], creationflags={R.NOWIN})\nopen(r'{tmp_path / 'pid'}', 'w').write(str(p.pid))\ntime.sleep(90)\n"
+    (tools / "links.py").write_text(child, encoding="utf-8")
+    monkeypatch.setattr(I.R, "ENGINE", str(tools))
+    monkeypatch.setattr(I, "CHECKERS", ("links",))
+    real = I.R.config.get
+    monkeypatch.setattr(I.R.config, "get", lambda k: list(I.CONNECTED) if k == "skip" else real(k))
+    docx(tmp_path / "m.docx", "Text")
+    got = I.run_checkers(str(tmp_path / "out"), str(tmp_path), [{"role": "main", "name": "m", "docx": "m.docx"}], True, seconds=4)
+    assert not got[0]["ran"] and "within 4 seconds" in got[0]["why"]
+    pid = int((tmp_path / "pid").read_text())
+    for _ in range(20):
+        if not R.alive(pid):
+            return
+        __import__("time").sleep(.25)
+    R.end(pid)
+    pytest.fail("the program it started still runs")
+
+
+# ---- a corrected number needs a source
+@pytest.mark.parametrize("fix,quote,want", [
+    ("1.19 -> 1.31", "odds 1.19", ([], [], [])), ("1.19 -> 1.42", "odds 1.19", (["1.42"], [], [])), ("change it to 1.42", "odds 1.19", (["1.42"], [], [])),
+    (".31 -> .44", "r = .31", ([], ["0.44"], [])), ("1.19 -> 5.27", "odds 1.19", ([], [], ["5.27"])), ("'100' -> '90'", "100 people", (["90"], [], [])), ("'100' -> '212'", "100 people", ([], [], [])),
+    ("p = 1.2e-7", "p", (["1.2e-7"], [], [])), ("p = 3.4e-05", "p", ([], [], [])), ("95% CI -> 90% CI", "95% CI", ([], [], [])), ("12.5%", "x", ([], [], [])), ("12.5", "x", (["12.5"], [], [])),
+    ("https://doi.org/10.1037/1.23", "x", ([], [], []))])
+def test_a_number_a_correction_brings_in_is_looked_up(fix, quote, want):
+    proof, every = I.Pile(["1.31 -0.44 3.4e-05 .125"]), I.Pile(["1.31 -0.44 3.4e-05 .125", "mean 5.27, N = 212"])
+    got = I.unproven(fix, quote, proof, every)
+    assert tuple([x.replace("0.44", ".44") for x in g] for g in got) == tuple([x.replace("0.44", ".44") for x in g] for g in want)
+
+
+def test_a_source_line_with_the_other_sign_needs_a_word(tmp_path):
+    (tmp_path / "reads").mkdir()
+    out, texts = str(tmp_path / "reads"), {"02-analysis/out.txt": "diff -0.44\n"}
+    errs = []
+    assert not I.source_line(out, texts, "N-1", "out.txt", "diff -0.44", ["0.44"], errs) and "other sign" in errs[0]
+    assert I.source_line(out, texts, "N-1", "out.txt", "diff -0.44", ["0.44"], [], "the groups are subtracted the other way round")
+    assert I.source_line(out, texts, "N-1", "out.txt", "diff -0.44", ["-0.44"], [])
+
+
+@pytest.mark.parametrize("how", [{"not_applicable": True}, {"blocked": "x"}, {"not_applicable": 5}])
+def test_setting_a_number_aside_needs_the_reason_in_words(run, how):
+    run.start(ODDS)
+    rc, out = run.build({"confirmed": ["R1-001"]}, {"numbers": [{"items": ["N-main-p1"], **how}]})
+    assert rc == 1 and "needs the reason in words" in out
+
+
+@pytest.mark.parametrize("how", ["reject", "comment"])
+def test_setting_a_proposal_aside_needs_the_reason_in_words(run, how):
+    run.start(ODDS)
+    checks(run, {})
+    rc, out = run.build({"confirmed": ["R1-001"]}, {**DONE, "checks": {"NOT-SPACE-01": {how: True}}})
+    assert rc == 1 and f"{how} needs" in out
+
+
+# ---- the eta-squared interval
+@pytest.mark.parametrize("t,want", [("95% CI", "95"), ("\u03b72 [95% CI]", "95"), ("95% CI for r, 90% CI for \u03b72", "90"), ("r [95% CI], \u03b72 [90% CI]", "90"), ("\u03b72 [95%]", "95"), ("\u03b72 (90% power)", None), ("CI = 95%", "95")])
+def test_the_level_is_the_one_given_for_eta(t, want):
+    got = I.level_of(t)
+    assert (got and got[0]) == want and (got is None or t[got[1]:got[1] + 2] == want)
+
+
+def test_a_power_statement_in_the_note_is_no_level(tmp_path):
+    _, _, e = judged(tmp_path, "Table 1", table(HEAD, *ROWS), "Note. The study had 95% power. CI = 95% confidence intervals.")
+    assert ("95% confidence intervals", "90% confidence intervals") in e and not any("power" in a or a == "95%" for a, _ in e)
+
+
+@pytest.mark.parametrize("who", ["Previous work found", "The published study found", "A prior study reported", "An earlier study found", "The meta-analysis found", "The target article found", "The literature gives, following Ash (2001),"])
+def test_a_value_credited_to_other_work_never_moves(tmp_path, who):
+    assert judged(tmp_path, f"{who} F(1, 210) = 52.47, \u03b72p = .20, 95% CI [.11, .29].")[2] == []
+
+
+@pytest.mark.parametrize("name", ["\u03b7G2", "generalized \u03b72", "\u03b72G"])
+def test_generalized_eta_squared_is_not_recomputed(tmp_path, name):
+    assert judged(tmp_path, f"F(1, 210) = 52.47, {name} = .20, 95% CI [.11, .29].")[2] == []
+
+
+@pytest.mark.parametrize("line,own", [("Mind 1 210 52.47 .20", True), ("F(1, 210) = 52.47", True), ("F value 52.47 on 1 and 210 DF", True), ("mean 52.47 n 210 1", False), ("52.47 211 1", False), ("Mind 1 210 52.9", False)])
+def test_an_f_is_ours_only_when_the_output_prints_it_as_one(line, own):
+    assert I.ours([line], [])(("1", "210", "52.47")) == own
+
+
+def test_an_f_of_zero_or_one_digit_proves_nothing():
+    assert not I.ours(["x 1 210 0.0"], [])(("1", "210", "0.0")) and not I.ours(["x 1 210 5"], [])(("1", "210", "5"))
+
+
+def test_the_original_may_print_the_same_f_shorter():
+    assert not I.ours(["Mind 1 210 52.47"], ["F(1, 210) = 52.5"])(("1", "210", "52.47"))
+
+
+@pytest.mark.parametrize("t,n", [("\u03b72 = .20 [.11, .29]", 1), ("\u03b72 = .20, 95% CI .11 to .29", 1), ("\u03b72 = .20, 95% CI [.11, .29]", 0), ("\u03b72 = .20, p = .03", 0)])
+def test_an_interval_code_cannot_read_is_listed(tmp_path, t, n):
+    assert len(I.unread_intervals(I.Doc(docx(tmp_path / "m.docx", t)))) == n
+
+
+# ---- what was looked at
+@pytest.mark.parametrize("ext,printed", [(".log", True), (".out", True), (".lst", True), (".txt", True), (".Rmd", False), (".csv", False), (".R", False)])
+def test_printed_output_is_searched_and_code_is_named(run, ext, printed):
+    p = run.tmp / f"analysis{ext}"
+    p.write_text("mean 5.27 odds 1.19 F 98.31 .32 .22 .41\n", encoding="utf-8")
+    assert run.go(R, "prepare", "--main", run.tmp / "main.docx", "--analysis", p, "--no-target", "none")[0] == 0
+    assert run.go(I, "make")[0] == 0
+    it = yaml.safe_load(open(os.path.join(run.out, "items.yaml"), encoding="utf-8"))
+    assert it["output"] == printed and it["not_looked_in"] == ([] if printed else [f"analysis{ext}"])
+    assert sum(len(x["open"]) for x in it["numbers"]) == (0 if printed else 6)
+
+
+@pytest.mark.parametrize("src,printed,ok", [("12.5% of them", ".125", True), ("12.5 of them", ".125", False), (".125", "12.5", True), ("0.0000012", "1.2e-6", True), ("1.2e-6", ".00", True)])
+def test_a_percentage_is_found_in_both_forms(src, printed, ok):
+    assert I.Pile([src]).has(printed) == ok
+
+
+def test_a_note_is_in_the_numbering_of_the_item_list(tmp_path):
+    p = docx(tmp_path / "m.docx", "Body.")
+    with zipfile.ZipFile(p, "a") as z:
+        z.writestr("word/footnotes.xml", f'<w:footnotes {NS}><w:footnote w:id="2">{par("A note.")}</w:footnote></w:footnotes>')
+    assert I.Doc(p).paras == R.docxtext().paragraphs(p) and I.Doc(p).paras[-1] == "A note."
+
+
+# ---- the delivered copy is believed as far as it bears its record out
+def test_a_record_of_edits_the_copy_does_not_hold_is_refused(run):
+    run.start(ODDS)
+    assert run.build({"confirmed": ["R1-001"]}, DONE)[0] == 0
+    c = docx(run.tmp / "main-AI.docx", *GOOD)
+    errs = I.check_copies(run.out, {c: {"F-001-a-m1": {"instances": 1, "ins": 1, "del": 1}}})
+    assert any("no comment in the file: F-001-a-m1" in e for e in errs), errs
+    untouched = docx(run.tmp / "main2-AI.docx", "We recruited 100 people.", "The mean was 5.27 and the odds were 1.19.", "F(1, 210) = 98.31, \u03b72 = .32, 95% CI [.22, .41].")
+    assert any("holds no tracked change" in e for e in I.check_copies(run.out, {untouched: {"F-001-a-m1": {"instances": 1, "ins": 1}}}))
+
+
+def test_an_address_on_a_private_network_is_named_as_such():
+    assert I.link_state([None, None, "not opened: x is on this computer or a private network", True]) == "not a public address"
+
+
+def test_one_question_with_several_answers_is_one_item(run, monkeypatch, tmp_path):
+    stem, one = str(tmp_path / "c"), {**ROW, "check": "TBL-PLACEHOLDER-01", "replace": "x", "choice": "c1"}
+    json.dump({**WHOLE, "findings": [{**one, "option": "it means zero"}, {**one, "option": "it means missing"}, ROW]}, open(stem + ".json", "w"))
+    monkeypatch.setattr(I, "run_checkers", lambda *a: [{"doc": "main", "name": "main.docx", "checker": "tablecells", "ran": True, "stem": stem, "why": None}])
+    got = run.start(ODDS)["checks"]
+    assert [x["check"] for x in got] == ["TBL-PLACEHOLDER-01", "COH-N-01"]
+    assert "it means zero; or it means missing" in got[0]["what"] and got[0]["replace"] is None and got[0]["edit"] is None
+
+
+def test_a_question_stands_where_its_subject_is(run, monkeypatch, tmp_path):   # one answer would write into the paragraph before the caption
+    stem, one = str(tmp_path / "c"), {**ROW, "check": "COH-XREF-01", "what": "Table 7 is never referred to", "choice": "c1"}
+    json.dump({**WHOLE, "findings": [{**one, "para": 0, "text": "last words", "option": "add"}, {**one, "para": 1, "text": "Table 7", "option": "remove"}]}, open(stem + ".json", "w"))
+    monkeypatch.setattr(I, "run_checkers", lambda *a: [{"doc": "main", "name": "main.docx", "checker": "tablecells", "ran": True, "stem": stem, "why": None}])
+    assert [x["para"] for x in run.start(ODDS)["checks"]] == [1]
+
+
+def two(a, b):
+    return "</w:p>".join([par(a)[:-6], par(b)])
+
+
+@pytest.mark.parametrize("a,b", [("F2 \u03b72", "[95% CI]"), ("", "\u03b72 [95% CI]"), ("\u03b72 [95%", "CI]")])
+def test_a_label_in_the_second_paragraph_of_a_heading_moves_too(tmp_path, a, b):
+    d, out, e = judged(tmp_path, "Table 1", table([*HEAD[:3], two(a, b)], *ROWS))
+    sure = [r for r in out if r["kind"] == "certain"]
+    assert not e or any("90" in new and "95" in old for old, new in e)   # bounds never move without their label
+    assert not sure or (a, b) != ("\u03b72 [95%", "CI]") or any("95" in old for old, _ in e)
+    if b.endswith("[95% CI]"):
+        assert sure and ("95% CI", "90% CI") in e
+
+
+@pytest.mark.parametrize("lines,own", [
+    (["Age 1 210 52.47 1.00"], False), (["Height 52.47 210 1.0"], False), (["Variable k n Mean SD", "Mind 1 210 52.47 8.10"], False), (["Df1 Df2 F p", "Mind 1 210 52.47 <.001"], True),
+    (["Effect df1 df2 F", "Mind 1 210 52.47"], True), (["Mind 1 210 52.47 8.2e-12"], True), (["Mind 1 210 52.47 .20"], True), (["Mind 1 210 52.47 .55"], False)])
+def test_a_row_of_bare_numbers_needs_a_sign_that_it_is_a_test(lines, own):
+    assert I.ours(["\n".join(lines)], [])(("1", "210", "52.47")) == own
+
+
+@pytest.mark.parametrize("fix,quote,want", [
+    ("N = 90 \u2192 123", "N = 90", ["123"]), ("Replace with N = 123", "N = 90", ["123"]), ("Report F(1, 97) = 4.52", "F(1, 98) = 4.52", ["97"]), ("para 12: 't(98)' -> 't(97)'", "x", ["97"]),
+    ("Report N = 90", "N = 91", []), ("Delete 3 words in para 12", "x", []), ("Report it as p < .001", "p = .000", []), ("Report it as p < .002", "p = .000", [".002"]), ("Report 95% of N = 90", "x", [])])
+def test_a_whole_number_or_threshold_in_any_wording_is_looked_up(fix, quote, want):
+    pile = I.Pile(["F = 4.52, p = 1.1e-06, N = 90"])
+    assert I.unproven(fix, quote, pile, pile) == (want, [], [])
+
+
+def test_a_public_link_this_network_hides_was_not_checked():
+    said = [None, None, "not opened: osf.io is on this computer or a private network", True]
+    assert I.link_state(said, "https://osf.io/abc") == "NOT FETCHED" and I.link_state(said, "http://localhost:1/x") == "not a public address"

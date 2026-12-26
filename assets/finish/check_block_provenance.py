@@ -1,6 +1,7 @@
-"""A gate for block inserts: the redline provenance check does not inspect numbers inside block
-INSERTS (paragraphs and table cells added with `block: {op: insert}`). This applies the same token rule to inserts: every
-number printed by an insert must appear, as its own token, in the edit's quoted source line
+"""A preview, before redline.py runs, of the numbers inside block INSERTS (paragraphs and table cells added with
+`block: {op: insert}`). redline.py checks them itself and more strictly: there a number must be in the quoted line, or in the
+`derivation`, or on a line the `derivation` cites as FILE:LINE; one that is merely somewhere in a named file does not count.
+Here every number printed by an insert must appear, as its own token, in the edit's quoted source line
 or its `derivation`, or (for identifiers such as ORCIDs, DOIs and page ranges, which the
 token rule splits at hyphens) as the same whole identifier in an evidence file the edit names in
 `source_ref` or `evidence`. Usage: python check_block_provenance.py --root DIR edits1.yaml [edits2.yaml ...]

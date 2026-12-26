@@ -137,7 +137,7 @@ def test_numbering_gap_anchors_on_real_text():
              "See Tables 1, 2 and 5."]
     F = C.Findings(); C.check_xrefs(paras, F)
     gap = [r for r in F.rows if "skips" in r["what"]]
-    assert len(gap) == 1
+    assert [r["para"] for r in gap] == [4, 6], "the caption and the reference to it"
     assert gap[0]["find"] in paras, "the anchor must be text that occurs in the document"
 
 
@@ -205,7 +205,8 @@ def test_a_structured_abstract_is_not_ended_by_its_own_Method_label():
              "Introduction", "Prose.", "Method", "The body's own method section."]
     F = run(paras, C.check_abstract)
     assert len(F.rows) == 1, [(r["para"], r["evidence"]) for r in F.rows]
-    assert any("structured" in n.lower() for n in F.notes), F.notes
+    # An explanation of how the abstract was read, not something left unestablished.
+    assert any("structured" in n.lower() for n in F.remarks), F.remarks
 
 
 # ------------------------------------------------------- df vs N: wrong REPLACEMENTS
@@ -833,7 +834,8 @@ def test_a_causal_verb_in_a_cited_paper_title_is_not_the_authors_claim():
                 "Waytz, A. (2010). Causes and consequences of mind perception."])
     assert len(F.rows) == 1, [r["para"] for r in F.rows]
     assert F.rows[0]["para"] == 0, F.rows[0]
-    assert any("reference" in n.lower() for n in F.notes), F.notes
+    assert any("reference" in n.lower() for n in F.remarks), F.remarks
+    assert not any("stopped at" in n for n in F.notes), "leaving out titles is no gap"
 
 
 def test_the_ci_level_finding_now_carries_the_recomputed_interval():
@@ -1011,9 +1013,10 @@ def test_a_numbering_gap_is_renumbered_and_every_cross_reference_moves_with_it()
              "See Tables 1, 2 and 5."]
     F = C.Findings(); C.check_xrefs(paras, F)
     gap = [r for r in F.rows if "skips" in r["what"]]
-    assert len(gap) == 1, [r["what"] for r in gap]
-    assert gap[0]["find"] == "Table 5" and gap[0]["replace"] == "Table 3", gap[0]
-    assert gap[0]["all"] is True, "the cross-references must move with the caption"
+    assert [(r["para"], r["find"], r["replace"]) for r in gap] == [
+        (4, "Table 5", "Table 3"),
+        (6, "Tables 1, 2 and 5", "Tables 1, 2 and 3")], "the reference moves with the caption"
+    assert not any(r["all"] for r in gap), "a substring edit reaches Table 50 too"
     assert "2 missing number" in gap[0]["evidence"] or "moves down 2" in gap[0]["evidence"]
 
 
@@ -1059,3 +1062,294 @@ def test_a_table_of_numbered_hypotheses_states_them(head, said, stated):
     F = C.Findings()
     C.check_hypotheses(paras, F, None, [{"rows": [[head, "Description"], ["1", said]], "cell_paras": [[[0], [1]], [[2], [3]]]}])
     assert (not any("stated nowhere" in r["what"] for r in F.rows)) == stated
+
+
+# ------------------------------------------------- p values: every number read whole
+def sev(F):
+    return [r["severity"] for r in F.rows]
+
+
+@pytest.mark.parametrize("text", [
+    "t(38) = 4.00, p = 2.9e-4", "t(38) = 4.00, p = 2.8 \u00d7 10\u207b\u2074",
+    "t(38) = 4.00, p = 2.8 x 10^-4", "\u03c7\u00b2(1, N = 200) = 10.83, p = .001",
+    "\u03c72(1, n = 1,200) = 10.83, p < .01", "chi-square(1) = 10.83, p = .001",
+    "t(38) = 2.50, p <= .05", "t(38) = 2.50, p \u2264 .05", "t(38) = 1.20, p \u2265 .05",
+    "t[38] = 2.50, p = .017", "F(1, 38) = 6.19, \u03b72p = .14, p = .017",
+    "F(1, 1,024) = 1,234.5, p < .001", "F(1, 38) < 1, p = .45",
+    "t(38) = 2.50, p = .017\u00b2", "t(38) = 2.50, p-value = .017"])
+def test_a_correct_p_in_any_apa_form_is_checked_and_silent(text):
+    F = run([text], C.check_pvalues, .05)
+    assert F.checked["COH-PVAL-01"] == 1 and F.rows == [] and F.notes == [], (
+        [r["evidence"] for r in F.rows], F.notes)
+
+
+@pytest.mark.parametrize("text", [
+    "t(38) = 1.00, p = 2.9e-4", "\u03c7\u00b2(1, N = 200) = 10.83, p = .20",
+    "t(38) = 1.00, p <= .05", "t(38) = 2.50, p \u2265 .05", "t[38] = 2.50, p = .217",
+    "F(1, 38) = 6.19, \u03b72p = .14, p = .117", "F(1, 38) < 1, p = .02"])
+def test_a_wrong_p_in_the_same_forms_is_a_must(text):
+    assert sev(run([text], C.check_pvalues, .05)) == ["must"]
+
+
+@pytest.mark.parametrize("text", [
+    "t(38) = 2.50, p = 0,017", "t(38) = 2,500, p = .017", "z = 2.50, p = .012",
+    "r = .35, p = .01", "F(1, 38) = 4.5 (MSE = 3.2), p = .04", "U = 310, p = .02",
+    "ts(38) > 2.5, ps < .02"])
+def test_a_statistic_that_cannot_be_read_is_counted_and_never_convicted(text):
+    F = run([text], C.check_pvalues, .05)
+    assert F.rows == [], [r["evidence"] for r in F.rows]
+    assert len(F.notes) == 1 and "did not check 1 p value" in F.notes[0], F.notes
+
+
+def test_a_p_that_belongs_to_no_statistic_is_not_a_limit():
+    assert run(["Results with p < .05 are called significant."], C.check_pvalues, .05).notes == []
+
+
+def test_the_corrected_threshold_replaces_the_p_and_keeps_the_statistic():
+    para = "Positivity differed, F(1, 317) = 124.20, p = .01."
+    r = run([para], C.check_pvalues, .05).rows[0]
+    assert para[r["at"]:].startswith(r["find"])
+    after = para[:r["at"]] + r["replace"] + para[r["at"] + len(r["find"]):]
+    assert after == "Positivity differed, F(1, 317) = 124.20, p < .001."
+
+
+def test_only_a_claim_about_alpha_can_make_a_decision_error():
+    assert sev(run(["t(38) = 3.00, p > .01"], C.check_pvalues, .05)) == ["should"]
+    assert sev(run(["t(38) = 3.00, p > .05"], C.check_pvalues, .05)) == ["must"]
+    # Between two declared levels, which one this test used is not known.
+    assert sev(run(["t(38) = 2.50, p = .005"], C.check_pvalues, (.01, .05))) == ["should"]
+
+
+def test_half_the_two_tailed_p_is_reported_but_not_as_a_wrong_conclusion():
+    F = run(["t(38) = 1.80, p = .040"], C.check_pvalues, .05)
+    assert sev(F) == ["should"] and "ONE-TAILED" in F.rows[0]["evidence"]
+    assert sev(run(["In a two-tailed test, t(38) = 1.80, p = .040"],
+                   C.check_pvalues, .05)) == ["must"]
+    F = run(["In a 1-tailed test, t(38) = 1.80, p = .040"], C.check_pvalues, .05)
+    assert F.rows == [] and "SKIPPED" in F.notes[0]
+
+
+@pytest.mark.parametrize("text, want", [
+    ("We set alpha at .01.", (.01,)), ("Cronbach's \u03b1 = .08", (.05,)),
+    ("The scale was reliable, \u03b1 = .85.", (.05,)),
+    ("\u03b1 = .05 for tests and \u03b1 = .01 for the rest", (.01, .05)),
+    ("Some propose \u03b1 = .005 (Smith et al., 2018).", (.05,)),
+    ("The Bonferroni corrected alpha = .01.", (.05,))])
+def test_the_papers_own_alpha_is_read(text, want):
+    assert C.stated_alphas([text]) == want
+
+
+# ------------------------------------------------------------ interval levels as numbers
+def test_a_level_is_compared_as_a_number():
+    for level in ("90", "90.0", "90.00"):
+        assert run(["Method", f"eta2 = .28, {level}% CI [.20, .36]"], C.check_ci_level).rows == []
+    assert run(["Method", "r(100) = .28, 95.0% CI [.09, .45]"], C.check_ci_level).rows == []
+    assert sev(run(["Method", "eta2 = .28, 95.0% CI [.20, .36]"], C.check_ci_level)) == ["must"]
+
+
+def test_the_ninety_percent_rule_is_not_applied_at_another_alpha():
+    F = run(["Method", "We used \u03b1 = .01.", "eta2 = .28, 98% CI [.20, .36]"], C.check_ci_level)
+    assert F.rows == [] and "alpha = .01" in F.notes[0], F.notes
+    F = run(["Method", "We used \u03b1 = .05.", "eta2 = .28, 98% CI [.20, .36]"], C.check_ci_level)
+    assert sev(F) == ["must"]
+
+
+def test_an_interval_in_a_form_the_check_does_not_read_is_counted():
+    F = run(["Method", "eta2 = .28 [.20, .36] and eta2 = .30, 95% confidence interval [.2, .4]"],
+            C.check_ci_level)
+    assert F.rows == [] and "did not check 2 interval" in F.notes[0], F.notes
+
+
+def test_a_partial_correlation_gets_its_own_interval_from_its_df():
+    """With k covariates df = n - 2 - k and the standard error is 1 / sqrt(n - k - 3)."""
+    import math
+    n, k, r = 100, 3, .3
+    lo, hi = C.effectsize_ci.r_ci(r, (n - 2 - k) + 2)
+    se = 1 / math.sqrt(n - k - 3)
+    assert lo == pytest.approx(math.tanh(math.atanh(r) - 1.959964 * se), abs=1e-6)
+    assert hi == pytest.approx(math.tanh(math.atanh(r) + 1.959964 * se), abs=1e-6)
+
+
+def test_no_fisher_interval_is_written_for_a_rank_correlation():
+    text = "r(998) = .3000, 90% CI [.25, .35]"
+    assert run(["Method", text], C.check_ci_level).rows[0]["replace"]
+    assert run(["Method", "Spearman " + text], C.check_ci_level).rows[0]["replace"] is None
+
+
+# ---------------------------------------------------------------- df against N
+def test_a_paragraph_opening_with_N_in_a_sentence_is_not_a_table_note():
+    F = run(["F(1, 240) = 4.5", "N = 240 participants were recruited for a different study."],
+            C.check_df_vs_n)
+    assert sev(F) == ["flag"] and "PROSE" in F.rows[0]["evidence"]
+    assert sev(run(["F(1, 240) = 4.5", "N = 240."], C.check_df_vs_n)) == ["must"]
+
+
+@pytest.mark.parametrize("f, n", [("F(1, 1024)", "1,024"), ("F(1, 1,024)", "1,024"),
+                                  ("F(1, 240.0)", "240"), ("F[1, 240]", "240")])
+def test_grouped_and_decimal_whole_numbers_are_compared(f, n):
+    assert sev(run([f"{f} = 4.5", f"Note. N = {n}."], C.check_df_vs_n)) == ["must"]
+
+
+def test_a_design_without_the_bound_gets_a_flag():
+    base = ["F(1, 240) = 4.5", "Note. N = 240."]
+    F = run(["We fitted a multilevel model."] + base, C.check_df_vs_n)
+    assert sev(F) == ["flag"] and "not bounded by N" in F.rows[0]["evidence"]
+
+
+def test_another_stated_sample_that_fits_the_F_makes_it_a_flag():
+    F = run(["Study 1 (N = 242) was larger.", "F(1, 240) = 4.5", "Note. N = 240."],
+            C.check_df_vs_n)
+    assert sev(F) == ["flag"] and "N = 242" in F.rows[0]["evidence"]
+
+
+def test_a_df_above_the_independent_groups_bound():
+    assert sev(run(["F(3, 238) = 4.5", "Note. N = 240."], C.check_df_vs_n)) == ["flag"]
+    assert run(["F(3, 236) = 4.5", "Note. N = 240."], C.check_df_vs_n).rows == []
+    # A paired contrast on 240 people prints exactly this, so it is counted, not flagged.
+    F = run(["F(1, 239) = 4.5", "Note. N = 240."], C.check_df_vs_n)
+    assert F.rows == [] and "within-participants" in F.notes[0], F.notes
+
+
+# ------------------------------------------------------------------- hypotheses
+def test_a_receptor_is_not_a_hypothesis():
+    F = run(["The H1 receptor and H2 blockers were given.", "H1, H2 and H3 receptors differ."],
+            C.check_hypotheses)
+    assert F.rows == [], [r["what"] for r in F.rows]
+    assert any("could not tell" in n for n in F.notes), F.notes
+
+
+def test_a_bare_label_is_convicted_only_where_it_names_a_hypothesis():
+    for text in ("The data supported H6.", "Higher ratings (H6) were found."):
+        assert sev(run([text], C.check_hypotheses)) == ["must"], text
+    assert "must" in sev(run(["H1: People comply.", "H1 and H6 were tested."], C.check_hypotheses))
+    F = run(["H6 was entered first."], C.check_hypotheses)
+    assert F.rows == [] and "could not tell" in F.notes[0]
+
+
+def test_hypothesis_lists_stop_at_the_next_clause_and_ranges_are_capped():
+    F = run(["Hypothesis 1. People comply.", "For Hypothesis 1, 20 participants were added."],
+            C.check_hypotheses)
+    assert F.rows == [], [r["what"] for r in F.rows]
+    F = run(["Hypotheses 1-20000 were supported."], C.check_hypotheses)
+    assert len(F.rows) == 0 and any("did not expand" in n for n in F.notes)
+
+
+# ------------------------------------------------------------------ cross-references
+def musts(paras, context=None, parts=None):
+    F = C.Findings()
+    C.check_xrefs(paras, F, context, parts)
+    return [r["what"].split(" is ")[0] for r in F.rows if r["severity"] == "must"], F
+
+
+@pytest.mark.parametrize("text", ["Table 1, 2020 participants took part.",
+                                  "As Table 1, 15 participants left.",
+                                  "In Table 1, 15% agreed.", "In Table 1, 1,024 people agreed.",
+                                  "See Table 1 and 15 participants.", "See Table 1.2."])
+def test_a_number_after_a_reference_is_not_always_an_exhibit(text):
+    assert musts(["Table 1. A", text])[0] == [], text
+
+
+@pytest.mark.parametrize("text, want", [
+    ("See Tables 1, 2, 9.", ["Table 2", "Table 9"]), ("Tables 1 and 9 show it.", ["Table 9"]),
+    ("(Table 1, 9)", ["Table 9"]), ("Tables 1-3 show it.", ["Table 2", "Table 3"])])
+def test_a_real_list_still_convicts(text, want):
+    got, F = musts(["Table 1. A", text])
+    assert got == want
+    assert all(r["find"] in text for r in F.rows if r["severity"] == "must")
+
+
+def test_a_wide_range_is_not_expanded():
+    got, F = musts(["Table 1. A", "See Tables 1-20000."])
+    assert got == [] and any("did not expand" in n for n in F.notes)
+
+
+def test_lettered_exhibits_are_seen():
+    assert musts(["Table S1. A", "See Table S1 and Table S9."])[0] == ["Table S9"]
+    got, F = musts(["Table 1. A", "See Table 1 and Table S2."])
+    assert got == [] and any("Table S2" in n for n in F.notes), "the supplement was not supplied"
+    got, F = musts(["Table 1. A", "See Table 1 and Table S2."], ["Table S1. X", "Table S2. Y"])
+    assert got == [] and not F.notes
+    F = musts(["Table S1. A", "Table S2. B", "See Table S1."])[1]
+    assert any("Table S2 has a caption but is never" in r["what"] for r in F.rows)
+    F = musts(["Figure S1. A", "Figure S2. B", "Figure S3. C", "See Figures S1-3."])[1]
+    assert F.rows == []
+
+
+def test_a_supplements_exhibit_is_not_this_papers():
+    for text in ("See Supplementary Table 7.", "See Table 7 in the supplement."):
+        got, F = musts(["Table 1. A", "See Table 1.", text])
+        assert got == [] and F.notes, text
+    assert musts(["Table 1. A", "See Tables 1, 3 and 4 of the original article."])[0] == []
+
+
+def test_a_running_header_is_not_a_caption():
+    paras = ["Table 1. A", "See Table 1.", "Table 7"]
+    parts = ["word/document.xml"] * 2 + ["word/header1.xml"]
+    assert musts(paras, None, parts)[1].rows == []
+
+
+def test_renumbering_changes_only_the_numbers_that_name_the_exhibit():
+    paras = ["Table 1. A", "Table 3. B", "Table 4. C", "See Tables 1, 3 and 4, and Table 3.",
+             "Unlike Table 3 of the original article, Table 30 is not ours."]
+    F = musts(paras)[1]
+    gap = [r for r in F.rows if "skips" in r["what"]]
+    assert not any(r["all"] for r in gap)
+    assert any("left 1 reference" in n for n in F.notes), F.notes
+    out = list(paras)
+    for r in sorted(gap, key=lambda r: -r["at"]):
+        t = out[r["para"]]
+        assert t[r["at"]:].startswith(r["find"])
+        out[r["para"]] = t[:r["at"]] + r["replace"] + t[r["at"] + len(r["find"]):]
+    assert out == ["Table 1. A", "Table 2. B", "Table 3. C", "See Tables 1, 2 and 3, and Table 2.",
+                   paras[4]]
+
+
+def test_a_gap_beside_a_repeated_number_is_not_closed():
+    F = musts(["Table 1. A", "Table 1. B", "Table 3. C", "See Tables 1 and 3."])[1]
+    gap = [r for r in F.rows if "skips" in r["what"]]
+    assert len(gap) == 1 and gap[0]["replace"] is None and "more than once" in gap[0]["evidence"]
+
+
+def test_deleting_an_uncited_caption_names_the_right_match():
+    paras = ["Table 12. X", "Table 1", "y", "See Table 12."]
+    cut = [r for r in musts(paras)[1].rows if r["block"]]
+    assert [r["text"] for r in cut] == ["Table 1"]
+    at = C.docxtext.resolve(paras, cut[0]["block"]["anchor"], cut[0]["block"]["occurrence"])
+    assert at == (1, 0), "`Table 1` also stands inside `Table 12`"
+
+
+# ------------------------------------------------------------------------ abstract
+def test_an_abstract_value_is_cleared_only_by_the_same_statistic():
+    def got(body, abstract="We found r = .35."):
+        return sev(run(["Abstract", abstract, "Introduction"] + body, C.check_abstract))
+    assert got(["The test gave p = .35."]) == ["flag"]
+    assert got(["Nothing here.", "References", "Smith, J. (2001). Title .35."]) == ["must"]
+    for body in ("r(38) = .35", "a correlation of .35", ".35", "rs = .35"):
+        assert got([body]) == [], body
+    assert got(["d = 0.80"], "The effect was d = 0.80.") == []
+    assert got(["\u03b72p = .14"], "The effect was \u03b72 = .14.") == []
+    assert got(["F(1, 38) = 1,234.5"], "We found F(1, 38.0) = 1,234.5.") == []
+
+
+def test_the_abstract_numbers_that_are_not_compared_are_counted():
+    F = run(["Abstract", "We found r = .35, p = .02, N = 80.", "Introduction", "r = .35"],
+            C.check_abstract)
+    assert F.rows == [] and "2 other number" in F.notes[0], F.notes
+
+
+def test_every_change_this_checker_writes_passes_the_provenance_gate(tmp_path, monkeypatch):
+    import yaml
+    from test_exhibits import build_docx, p, tbl
+    body = (p("Table 1. A") + p("Table 3. B") + p("See Tables 1 and 3 for the scale means of "
+            "every group in the study.") + p("It differed, F(1, 317) = 124.20, p = .01.")
+            + "".join(p(f"Figure {n}") + p(f"caption body {n}") for n in range(1, 9))
+            + p("Table 4. C") + p("Method") + p("Then F(1, 317) = 124.20, eta2p = .28, "
+                                                "95% CI [.20, .36]."))
+    out = tmp_path / "e.yaml"
+    monkeypatch.setattr(sys, "argv", ["coherence.py", "--doc", str(build_docx(
+        tmp_path / "d.docx", body)), "--emit-edits", str(out)])
+    C.main()
+    edits = yaml.safe_load(out.read_text(encoding="utf-8"))
+    changed = [e for e in edits if e.get("replace") is not None or e.get("block")]
+    assert {e["id"][:-4] for e in changed} == {"COH-PVAL-01", "COH-XREF-01", "COH-CILEVEL-01"}
+    assert C.provenance.problems(edits) == []

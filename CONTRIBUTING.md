@@ -18,6 +18,6 @@ python bin/rule_lint.py
 - No real manuscripts, participant data or names in tests; use invented examples.
 - A change to the rules in `SKILL.md` or `references/` must keep `bin/rule_lint.py` at exit 0.
 
-The tests need no network, no Claude account, no R and no Node.
+The tests run on your own computer; this repository uses no automatic test service, so say in a pull request on which system you ran them. They need no network, no Claude account, no R and no Node.
 
 By contributing you agree that your contribution is licensed under AGPL-3.0-only, like the rest of the repository.

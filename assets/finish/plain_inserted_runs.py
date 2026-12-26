@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zipfile
 from lxml import etree
-from ours import ours
+from ours import docxtext, ours
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 q = lambda t: f"{{{W}}}{t}"
@@ -35,8 +35,8 @@ def coloured(root):
 
 
 path = sys.argv[1]
-with zipfile.ZipFile(path) as z:
-    root = etree.fromstring(z.read("word/document.xml"))
+with docxtext.open_docx(path) as z:
+    root = docxtext.read_part(z, "word/document.xml")
 gone = 0
 for c in coloured(root):
     c.getparent().remove(c); gone += 1

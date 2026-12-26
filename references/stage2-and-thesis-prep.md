@@ -141,6 +141,7 @@ own instructions and the letter of acceptance come first.
   then `open_read.py fold`, `assets/finish/make_issues.py`, `open_read.py delivered`.
 - What trips people up in `redline.py`:
   - a `judgement` edit still needs `source_ref` and `source_quote`;
+  - a value that is not in the quote, or a claim that is turned round, needs one line of `derivation`, or it ships as a comment;
   - a find/replace whose middle part is the same on both sides can be refused: split it;
   - two finds that share a word overlap;
   - `block: {op: delete, what: table}` deletes a whole table; `before: true` inserts before the anchor;

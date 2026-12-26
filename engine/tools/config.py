@@ -4,11 +4,13 @@ Order: the environment variable MV_CONFIG names the file; else ~/.config/manuscr
 (Windows: %APPDATA%\\manuscript-verify\\config.yaml). No file means the defaults below.
 """
 import os
+import re
 
 SKIPPABLE = ("links", "effectcheck", "citelink", "referencecheck")
 DEFAULTS = {
     "read_models": ["opus", "sonnet", "opus"],   # models of the blind reads, in turn; at least two different ones
     "second_model": "sonnet",                    # checks, in the sources, what was set aside or changed
+    "careful_model": None,                       # reads the original article, and checks merges and wordings; empty = opus if you use it, else the first of read_models
     "house_rules": None,                         # a Python file with your own wording rules
     "house_rules_brief": None,                   # a text file with the same rules in words, for the blind reads
     "private_folders": [],                       # folders the blind reads may never open, besides ~/.claude and ~/.codex
@@ -27,6 +29,22 @@ def path():
     return os.path.join(base, "manuscript-verify", "config.yaml")
 
 
+def family(m):
+    """Two versions, or two names, of one model are one model."""
+    known = re.search(r"(?i)opus|sonnet|haiku|fable", str(m))
+    if known:
+        return known[0].lower()
+    return re.sub(r"[\d.\-]*(?:-latest)?(?:\[.*\])?$", "", re.sub(r"^claude-(?:[\d-]+)?", "", str(m).strip().lower())) or str(m)
+
+
+def folder(p, where):
+    """A private folder as a full path. One that cannot be meant exactly is an error: a rule about a folder that does not exist forbids nothing."""
+    full = os.path.expandvars(os.path.expanduser(p.strip()))
+    if not os.path.isabs(full):
+        raise SystemExit(f"{where}: private_folders needs full paths (or ~/...); not {p!r}")
+    return os.path.normpath(full)
+
+
 def load():
     p = path()
     if not os.path.isfile(p):
@@ -42,13 +60,27 @@ def load():
         raise SystemExit(f"{p}: unknown setting(s) {', '.join(unknown)}; known: {', '.join(DEFAULTS)}")
     d = {**DEFAULTS, **d}
     m = d["read_models"]
-    if not isinstance(m, list) or len(set(m)) < 2:
+    if isinstance(m, list) and not all(isinstance(x, str) and x.strip() for x in m):
+        raise SystemExit(f"{p}: read_models is a list of model names, like [opus, sonnet]")
+    if not isinstance(m, list) or len({family(x) for x in m}) < 2:
         raise SystemExit(f"{p}: read_models needs at least two different models. The programs alone do not "
                          "find enough, and one model repeats its own misses.")
     bad = [x for x in d["skip"] or [] if x not in SKIPPABLE] if isinstance(d["skip"] or [], list) else [d["skip"]]
     if bad:
         raise SystemExit(f"{p}: skip can name {', '.join(SKIPPABLE)}; not {', '.join(map(str, bad))}. The blind reads cannot be switched off.")
-    return {**d, "skip": d["skip"] or []}
+    for k, default in DEFAULTS.items():
+        if not isinstance(default, list) and d[k] is not None and not isinstance(d[k], str):
+            raise SystemExit(f"{p}: {k} takes one value in words, not {d[k]!r}")
+    own = d["private_folders"] or []
+    if not isinstance(own, list) or not all(isinstance(x, str) and x.strip() for x in own):
+        raise SystemExit(f"{p}: private_folders is a list, like [~/Documents/patients]")
+    return {**d, "skip": d["skip"] or [], "private_folders": [folder(x, p) for x in own]}
+
+
+def careful_model():
+    """The model of the read against the original article and of the checks `covered` and `wording`."""
+    d = load()
+    return d["careful_model"] or next((m for m in d["read_models"] if family(m) == "opus"), d["read_models"][0])
 
 
 def get(key):

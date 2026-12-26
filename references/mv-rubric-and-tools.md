@@ -23,7 +23,7 @@ them a second time. In `engine/tools/`:
 | `notation.py` | italics (read from the formatting), leading zeros, spacing, exact p values, one name per term |
 | `exhibits.py` | duplicate numbers, a caption without a table, empty tables, notes that describe other columns |
 | `links.py` | dead links, view-only links, links through a library proxy; what it cannot settle is UNCONFIRMED, not dead |
-| `tablecells.py` | totals, impossible values, holes in the cells of a table; needs docpluck, and `make` does not run it: `tablecells.py --doc M.docx --json <file>` |
+| `tablecells.py` | totals, impossible values, holes in the cells of a table; needs docpluck, without it only what the Word file itself shows; `make` runs it |
 | `effectsize_ci.py` | the interval that an F should have carried |
 | `redline.py` | the review copy: tracked changes with comments, one Word author per layer |
 | `preservation.py` | nothing of the authors' was lost |

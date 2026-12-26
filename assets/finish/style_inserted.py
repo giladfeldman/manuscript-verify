@@ -5,7 +5,7 @@ Touches only runs inside w:ins and paragraphs that are wholly inserted, so rejec
 Usage: python style_inserted.py file.docx [base.docx]   (edits in place)"""
 import copy, os, re, shutil, sys, tempfile, zipfile
 from lxml import etree
-from ours import ours
+from ours import docxtext, ours
 
 q = lambda t: "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}" + t
 SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -15,8 +15,8 @@ ORDER = ["rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strik
 TOK = re.compile(r"(?<=\btarget)(?P<sub>[LI])(?![A-Za-z])|(?<=\bBF)(?P<sub2>01|10)\b|(?P<it>\b[Vpnw](?= [=<>] )|\bp(?=-values?\b)|^Note(?=[.:] ))")
 LABEL = re.compile(r"(?:Table|Figure)\s+S?\d+\b")   # a caption keeps its bold and its own layout
 path = sys.argv[1]; mine = ours(*sys.argv[2:3])
-with zipfile.ZipFile(path) as z:
-    root = etree.fromstring(z.read("word/document.xml"))
+with docxtext.open_docx(path) as z:
+    root = docxtext.read_part(z, "word/document.xml")
 text = lambda p: "".join(t.text or "" for t in p.iter(q("t")))
 inserted = lambda p: mine(p.find(f"{q('pPr')}/{q('rPr')}/{q('ins')}"))
 style = lambda p: (lambda s: s.get(q("val")) if s is not None else "")(p.find(f"{q('pPr')}/{q('pStyle')}"))
@@ -81,9 +81,9 @@ for sec in list(root.iter(q("sectPr"))):
     for c in sec:
         if etree.QName(c).localname not in ("headerReference", "footerReference"): old.append(copy.deepcopy(c))
     m.set(q("right"), m.get(q("left")))
-    any_ins = next(root.iter(q("ins"), q("del")), None); who = lambda k, d: any_ins.get(q(k), d) if any_ins is not None else d; ch = etree.SubElement(sec, q("sectPrChange"))
+    any_ins = next((e for e in root.iter(q("ins")) if mine(e)), None); who = lambda k, d: any_ins.get(q(k), d) if any_ins is not None else d; ch = etree.SubElement(sec, q("sectPrChange"))
     ch.set(q("id"), str(max((int(e.get(q("id"))) for t in ("ins", "del", "rPrChange", "pPrChange") for e in root.iter(q(t)) if (e.get(q("id")) or "").isdigit()), default=0) + 5000 + n_margin))
-    ch.set(q("author"), who("author", "5-prose")); ch.set(q("date"), who("date", "2026-01-01T00:00:00Z")); ch.append(old); n_margin += 1
+    ch.set(q("author"), who("author", "5-prose")); ch.set(q("date"), who("date", docxtext.revision_stamp())); ch.append(old); n_margin += 1
 fd, tmp = tempfile.mkstemp(suffix=".docx", dir=os.path.dirname(os.path.abspath(path))); os.close(fd)
 with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
     for it in zin.infolist():

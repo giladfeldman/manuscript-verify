@@ -33,3 +33,26 @@ def test_read(settings, text, key, value):
 def test_a_named_file_that_is_missing_is_an_error(settings):
     with pytest.raises(SystemExit, match="does not exist"):
         config.load()
+
+
+# ------------------------------------------------------------------ audit of version 1.0.0
+@pytest.mark.parametrize("text,why", [
+    ("read_models: [opus, claude-opus-5-6]", "two different"), ("read_models: [claude-sonnet-5-6, sonnet]", "two different"), ("read_models: ['opus[1m]', opus]", "two different"),
+    ("read_models: [opus, 5]", "model names"), ("read_models: [opus, '']", "model names"),
+    ("second_model: [sonnet]", "one value"), ("house_rules: 3", "one value"),
+    ("private_folders: patients", "is a list"), ("private_folders: [5]", "is a list"), ("private_folders: [patients]", "full paths"), ("private_folders: [../patients]", "full paths")])
+def test_a_setting_that_would_not_do_what_it_says_is_refused(settings, text, why):
+    settings(text)
+    with pytest.raises(SystemExit, match=why):
+        config.load()
+
+
+def test_a_private_folder_under_home_is_the_real_folder(settings):
+    settings("private_folders: [~/patients]")
+    assert config.get("private_folders") == [str(Path.home() / "patients")]
+
+
+@pytest.mark.parametrize("text,want", [("", "opus"), ("read_models: [sonnet, claude-opus-5-6]", "claude-opus-5-6"), ("read_models: [sonnet, haiku]", "sonnet"), ("careful_model: haiku", "haiku")])
+def test_the_careful_model_is_one_the_user_has(settings, text, want):
+    settings(text)
+    assert config.careful_model() == want

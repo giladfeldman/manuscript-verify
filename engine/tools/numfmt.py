@@ -15,7 +15,37 @@ NEVER WRITE MORE DECIMALS THAN THE SOURCE HAS. A source recording alpha as `0.94
 to a manuscript printing three decimals, would give `.940`: a third decimal nobody
 computed. The output is capped at the source's own precision.
 """
+import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+# A NUMBER AS A MANUSCRIPT PRINTS IT, beyond plain digits: a typographic minus, thousands
+# commas (`1,024`), and the two ways scientific notation appears (`2.9e-4`, `2.9 × 10^-4`).
+# The power of ten needs a sign or a caret: `3 × 104` may be a flattened 10⁴ or the integer
+# 104, and nothing in the text says which.
+_MINUS = str.maketrans({"−": "-", "–": "-", "‑": "-", "⁻": "-"})
+_SUPER = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+_POWER = re.compile(r"\s*[x×*·]\s*10\s*(?:\^\s*([-+]?\d+)|([-+]\d+))$")
+_THOUSANDS = re.compile(r"[-+]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def number(printed):
+    """The Decimal a printed number denotes, or None when it is not one.
+
+    The Decimal keeps the printed precision: `2.90e-4` is 2.90 × 10⁻⁴, with its last digit
+    in the sixth decimal place.
+    """
+    s = str(printed).strip().translate(_MINUS)
+    s = _POWER.sub(lambda m: "e" + (m.group(1) or m.group(2)), s.translate(_SUPER))
+    ten = re.fullmatch(r"10\s*(?:\^\s*([-+]?\d+)|([-+]\d+))", s)   # `p < 10^-4`
+    if ten:
+        s = "1e" + (ten.group(1) or ten.group(2))
+    if _THOUSANDS.fullmatch(s):
+        s = s.replace(",", "")
+    try:
+        d = Decimal(s)
+    except (InvalidOperation, ValueError, ArithmeticError):
+        return None
+    return d if d.is_finite() else None
 
 
 def decimals(s):
@@ -35,8 +65,17 @@ def decimals(s):
 
 
 def dec(printed):
-    """Decimal places in a number as a MANUSCRIPT printed it (`.214` -> 3, `0` -> 0)."""
+    """Decimal places in a number as a MANUSCRIPT printed it (`.214` -> 3, `0` -> 0).
+
+    SCIENTIFIC NOTATION MOVES THE LAST DIGIT, so its places are read from the exponent and
+    not from the characters after the dot: `5e-3` has 3, and `1.2e3` has -2, because its
+    last printed digit counts hundreds. A plain `1200` keeps 0.
+    """
     s = str(printed).strip().lstrip("-")
+    if not re.fullmatch(r"[\d.,]*", s):
+        d = number(s)
+        if d is not None:
+            return -d.as_tuple().exponent
     return len(s.split(".")[1]) if "." in s else 0
 
 
@@ -74,7 +113,7 @@ def fmt_like(source, printed, like=None):
         Decimal(str(printed).strip())
     except (InvalidOperation, ValueError, ArithmeticError):
         return None
-    d_pr = max(dec(printed), dec(like) if like else 0)
+    d_pr = max(dec(printed), dec(like)) if like else dec(printed)
     d = min(d_pr, d_src)
     q = Decimal(str(source).strip()).quantize(Decimal(1).scaleb(-d), rounding=ROUND_HALF_UP)
     out = f"{abs(q):f}"

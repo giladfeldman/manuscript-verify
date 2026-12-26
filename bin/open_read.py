@@ -57,15 +57,17 @@ ROLES = [  # flag, folder, what the brief calls it
     ("materials", "05-materials", "the materials participants saw"),
     ("reply", "06-reply-letter", "the reply to reviewers: every change it claims is checkable"),
 ]
-TEXT = {".txt", ".md", ".r", ".rmd", ".qmd", ".csv", ".tsv", ".py", ".yaml", ".yml", ".json", ".jasp.txt", ".qsf", ".tex", ".rnw", ".bib", ".log", ".out", ".sps", ".do"}
+TEXT = {".txt", ".md", ".r", ".rmd", ".qmd", ".csv", ".tsv", ".py", ".yaml", ".yml", ".json", ".jasp.txt", ".qsf", ".tex", ".rnw", ".bib", ".log", ".out", ".lst", ".sps", ".do"}
 SEV = {"must": 0, "should": 1, "nice": 2}
 SEAT_TOOLS = ("Read", "Grep", "Glob", "Write", "Edit")   # Write/Edit reach only the read's own folder
 FIELDS = ("class", "severity", "doc", "where", "quote", "claim", "evidence", "fix", "confidence")
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WINDOWS = os.name == "nt"
+OWN_GROUP = {"creationflags": NOWIN | subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}   # so that `end` can stop it with everything it started
 STRIP_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ID",
-             "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_EFFORT_LEVEL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
-MODELS = os.environ.get("MV_READ_MODEL") or ",".join(config.get("read_models"))   # mixed reads missed less than repeats of one model
+             "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_EFFORT_LEVEL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS")
+SECRET = re.compile(r"(?i)TOKEN(?!S$)|SECRET|PASSW|API_?KEY|CREDENTIAL|PRIVATE_?KEY")   # names of variables that hold a key of some other program
+CLOUD = re.compile(r"(?i)^(?:AWS|GOOGLE|GCLOUD|CLOUDSDK|AZURE|ANTHROPIC)_")       # needed when Claude Code was set up for Bedrock, Vertex or Foundry
 SEAT_LIMIT_S = 45 * 60
 EFFORT = os.environ.get("MV_READ_EFFORT") or "high"   # unset, a read runs at medium and missed about 8 more of 111 known errors
 
@@ -76,6 +78,39 @@ if __name__ == "__main__":
 
 class Refused(Exception):
     pass
+
+
+def models():
+    """The models of the plain reads, in turn. Asked for when needed, so a broken settings file never stops `clean` or `stop`."""
+    return [m.strip() for m in (os.environ.get("MV_READ_MODEL") or ",".join(config.get("read_models"))).split(",")]   # mixed reads missed less than repeats of one model
+
+
+def seat_env(env):
+    """What a read inherits: the sign-in of Claude Code itself, no key or gateway that would bill another account, and no key of another program."""
+    try:   # Bedrock, Vertex or Foundry can be switched on in Claude Code's own settings instead
+        own = json.load(open(os.path.join(env.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "settings.json"), encoding="utf-8")).get("env") or {}
+    except (OSError, ValueError, AttributeError):
+        own = {}
+    cloud = any((env.get(k) or own.get(k)) not in (None, "", "0", 0, "false") for k in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"))
+    return {**no_keys(env), **{k: v for k, v in env.items() if k == "CLAUDE_CODE_OAUTH_TOKEN" or cloud and CLOUD.match(k) and k not in STRIP_ENV}}
+
+
+def no_keys(env):
+    """What a program that calls no model inherits: no key at all."""
+    return {k: v for k, v in env.items() if k not in STRIP_ENV and not SECRET.search(k)}
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for part in iter(lambda: fh.read(1 << 20), b""):
+            h.update(part)
+    return h.hexdigest()
+
+
+def changed_since(s):
+    """Files of the package that are no longer what `prepare` copied: findings and paragraph numbers would be about an older version."""
+    return [f["source"] for f in s.get("files") or [] if f.get("sha256") and os.path.isfile(f["path"]) and sha(f["path"]) != f["sha256"]]
 
 
 class _Once(yaml.CSafeLoader if hasattr(yaml, "CSafeLoader") else yaml.SafeLoader):
@@ -175,13 +210,12 @@ def docx_to_txt(src, dst):
 
 def docx_comments(src, dst):
     """The comments already in the author's file; returns how many (0 writes nothing)."""
-    from lxml import etree
     m, w = docxtext(), "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    with zipfile.ZipFile(src) as z:
+    with m.open_docx(src) as z:
         if "word/comments.xml" not in z.namelist():
             return 0
-        comments = list(etree.fromstring(z.read("word/comments.xml")).iter(w + "comment"))
-        root = etree.fromstring(z.read("word/document.xml"))
+        comments = list(m.read_part(z, "word/comments.xml").iter(w + "comment"))
+        root = m.read_part(z, "word/document.xml")
     if not comments:
         return 0
     paras, sep = list(m.paragraph_elements(root)), {w + "p", w + "br", w + "tab", w + "cr"}
@@ -229,11 +263,10 @@ def docx_comments(src, dst):
 def tracked(src):
     """Paragraphs that hold a tracked change nobody has accepted or rejected; a redline tool may refuse to edit them.
     A changed row or cell counts at its first paragraph. Footnotes are not looked at."""
-    from lxml import etree
-    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    with zipfile.ZipFile(src) as z:
-        root = etree.fromstring(z.read("word/document.xml"))
-    paras = list(docxtext().paragraph_elements(root))
+    w, m = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}", docxtext()
+    with m.open_docx(src) as z:
+        root = m.read_part(z, "word/document.xml")
+    paras = list(m.paragraph_elements(root))
     index, hit = {p: i for i, p in enumerate(paras)}, set()
     for el in root.iter(*(w + t for t in ("ins", "del", "moveFrom", "moveTo", "rPrChange", "pPrChange", "tcPrChange", "trPrChange", "cellIns", "cellDel"))):
         p = next((x for x in el.iterancestors(w + "p") if x in index), None)
@@ -287,11 +320,17 @@ def prepare(a):
     os.makedirs(a.out, exist_ok=True)
     base = os.environ.get("MV_READS_ROOT") or os.path.join(
         os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.cache"), "manuscript-verify", "reads")
-    root = os.path.join(os.path.abspath(base), "mvread-" + uuid.uuid4().hex[:10])
+    base = os.path.abspath(base)
+    for p in closed_folders():   # a rule that forbids the folder above the reads would forbid them their own work, and leaving it out would forbid nothing
+        if inside(base, p):
+            raise Refused(f"the private copy would be made in {base}, which lies in {p}, a folder the reads may not open. Name another place with the environment variable MV_READS_ROOT")
+    root, made = os.path.join(base, "mvread-" + uuid.uuid4().hex[:10]), uuid.uuid4().hex
     pkg = os.path.join(root, "package")
+    os.makedirs(base, exist_ok=True)
+    os.mkdir(root, 0o700)   # outside Windows: nobody else on this computer can look in
     os.makedirs(pkg)
-    json.dump({"out": os.path.abspath(a.out)}, open(os.path.join(root, "OWNER.json"), "w"))
-    save_state(a.out, {"root": root, "reads": []})   # written first, so clean can always find the folder
+    json.dump({"out": os.path.abspath(a.out), "made": made}, open(os.path.join(root, "OWNER.json"), "w"))
+    save_state(a.out, {"root": root, "made": made, "reads": []})   # written first, so clean can always find the folder
     try:
         fill(a, root, pkg)
     except BaseException:   # a refused prepare leaves nothing behind: fix the file and run it again
@@ -339,7 +378,7 @@ def fill(a, root, pkg):
                 continue
             shown = name + (".txt" if ext in (".docx", ".html", ".htm", ".pdf") else os.path.splitext(src)[1])
             tree.setdefault(folder, []).append(f"  {shown}   {note}")
-            files.append({"role": role, "name": name, "source": os.path.basename(src), "text": f"{folder}/{shown}", **({"docx": f"{folder}/{name}{ext}"} if ext == ".docx" else {}),
+            files.append({"role": role, "name": name, "source": os.path.basename(src), "path": os.path.abspath(src), "sha256": sha(src), "text": f"{folder}/{shown}", **({"docx": f"{folder}/{name}{ext}"} if ext == ".docx" else {}),
                           **({"pdf": f"{folder}/{name}{ext}", "pages": open(dst + ".txt", encoding="utf-8", errors="replace").read().count("\f")} if ext == ".pdf" else {})})
             packed = True
             if ext == ".docx" and role in ("main", "supp"):
@@ -369,34 +408,32 @@ def fill(a, root, pkg):
         print("NOT IN THE PACKAGE:", s)
     for s in pending:
         print(s)
-    save_state(a.out, {"root": root, "reads": [], "skipped": skipped, "files": files, "no_target": a.no_target})
+    save_state(a.out, {**state(a.out), "reads": [], "skipped": skipped, "files": files, "no_target": a.no_target})
     print(f"prepared: {sum(len(v) for v in tree.values())} entries, {len(skipped)} file(s) left out")
 
 
 # ---------------------------------------------------------------- start / wait / stop
-def settings_for(root, name, names):
-    """Deny rules: the user's own folders, the other reads and the shared package."""
-    d = {"permissions": {"deny": []}}
-    extra = os.environ.get("MV_READ_SETTINGS")
-    if extra:
-        d = json.load(open(extra, encoding="utf-8"))
-        d.setdefault("permissions", {}).setdefault("deny", [])
+def closed_folders():
     home = os.path.expanduser("~")
-    for p in [os.path.join(home, ".claude"), os.path.join(home, ".codex"), *config.get("private_folders"),
-              os.path.join(root, "package")] + \
-             [os.path.join(root, n) for n in names if n != name]:
-        if os.path.normcase(os.path.abspath(root)).startswith(os.path.normcase(os.path.abspath(p)) + os.sep):
-            continue   # never deny the read its own folder
-        d["permissions"]["deny"] += [f"{v}({os.path.join(rule_path(p), '**')})" for v in ("Read", "Edit")]
-    return d
+    return [os.path.join(home, ".claude"), os.path.join(home, ".codex"), *config.get("private_folders")]
 
 
-def family(m):
-    """Two versions, or two names, of one model are one model."""
-    known = CLAUDE.search(str(m))
-    if known:
-        return known[0].lower()
-    return re.sub(r"[\d.\-]*(?:-latest)?(?:\[.*\])?$", "", re.sub(r"^claude-(?:[\d-]+)?", "", str(m).strip().lower())) or str(m)
+def inside(p, folder):
+    """Is `p` this folder or something in it, once every link on the way is followed?"""
+    a, b = (os.path.normcase(os.path.realpath(x)) for x in (p, folder))
+    return a == b or a.startswith(b.rstrip(os.sep) + os.sep)
+
+
+def settings_for(root, name, names):
+    """Deny rules: the user's own folders, the other reads, the shared package and the files beside them. In Claude Code a rule for Read also
+    holds for Grep and Glob, and one for Edit also for Write. These rules come on top of the main one: without permission nothing outside
+    the read's own folder opens at all (tried with version 2.1.358: Read, Grep and Glob, also through a link to another folder)."""
+    deny = [os.path.join(rule_path(p), "**") for p in [*closed_folders(), os.path.join(root, "package"), *(os.path.join(root, n) for n in names if n != name)]]
+    deny += [os.path.join(rule_path(root), x) for x in ("*.json", "*.md")]   # whose run this is, and the briefs
+    return {"permissions": {"deny": [f"{v}({p})" for p in deny for v in ("Read", "Edit")]}}
+
+
+family = config.family
 
 
 def stated(text):
@@ -416,19 +453,21 @@ def families(reads):
     return sorted({family(r.get("model") or r.get("asked")) for r in reads if r["status"] == "ok" and r.get("kind") != "original"})
 
 
-CLAUDE = re.compile(r"(?i)opus|sonnet|haiku|fable")
+CLAUDE = re.compile(r"(?i)opus|sonnet|haiku|fable")   # as in config.family
 WORD = r"(PASS|FAIL|PARTIAL|INCONCLUSIVE)\b"
 VERDICT = re.compile(r"\b(?i:verdict)\b(?:[^\n.:=|]{0,40}[:=]|\s+is\b)?[^\w<]*\b" + WORD)   # `verdict=PASS`, `**Verdict:** PASS`, a heading or a table cell
-VERDICT_LINE = re.compile(r"(?im)^[\s#*_`|-]*verdict\b[\s*_`=:|-]*" + WORD + r"[\s*_`|.]*$")   # in small letters only when it stands alone
-ALLOWED = {"PARTIAL": {"FAIL", "PARTIAL", "INCONCLUSIVE"}, "INCONCLUSIVE": {"INCONCLUSIVE"}}
+VERDICT_LINE = re.compile(r"(?im)^[\s#*_`|-]*(?:(?:the|our|final|overall)\s+)*verdict\b[\s*_`=:|-]*" + WORD + r"[\s*_`|.]*$")   # in small letters only when it stands alone
+ALLOWED = {"FAIL": {"FAIL", "INCONCLUSIVE"}, "PARTIAL": {"FAIL", "PARTIAL", "INCONCLUSIVE"}, "INCONCLUSIVE": {"INCONCLUSIVE"}}
 
 
 def start(a):
+    if a.n < 1:
+        raise Refused("--n is the number of reads to start: 1 or more")
     s = state(a.out)
     if s["reads"] and not a.add:
         raise Refused("reads were already started here; --add launches more")
-    first, models = len(s["reads"]) + 1, [m.strip() for m in (a.model or MODELS).split(",")]
-    todo = [(models[k % len(models)], "plain") for k in range(a.n)]
+    first, names_ = len(s["reads"]) + 1, [m.strip() for m in a.model.split(",")] if a.model else models()
+    todo = [(names_[k % len(names_)], "plain") for k in range(a.n)]
     has_original = os.path.isfile(os.path.join(s["root"], "brief-original.md"))
     if a.original and not has_original:
         raise Refused("there is no original article in this package")
@@ -438,15 +477,15 @@ def start(a):
             failed = [(r["asked"], r.get("kind") or "plain") for r in load(os.path.join(a.out, "reads.yaml"))["reads"] if r["status"] != "ok"]
         if failed:
             todo = [failed[k % len(failed)] for k in range(a.n)]
-            todo = [(models[k % len(models)] if a.model else m, kind) for k, (m, kind) in enumerate(todo)]
+            todo = [(names_[k % len(names_)] if a.model else m, kind) for k, (m, kind) in enumerate(todo)]
         if a.original:
-            todo = [(a.model or "opus", "original")]
+            todo = [(a.model or config.careful_model(), "original")]
     if not a.add and len(families([{"status": "ok", "model": m} for m, _ in todo])) < 2:
         print("WARNING: these reads use fewer than two different models, so this run can only end INCONCLUSIVE. Use --n 2 or more with two models.")
     if not a.add:
         s["wanted_plain"] = a.n
         if has_original and a.n > 1:
-            todo.append(("opus", "original"))
+            todo.append((config.careful_model(), "original"))
         s["wanted"] = len(todo)
     names = [f"r{i}" for i in range(1, first + len(todo))]
     for name, (model, kind) in zip(names[first - 1:], todo):
@@ -458,14 +497,14 @@ def start(a):
 
 def launch(root, name, names, model, brief, computed=None):
     d = os.path.join(root, name)
-    shutil.copytree(os.path.join(root, "package"), os.path.join(d, "work"))
+    shutil.copytree(os.path.join(root, "package"), os.path.join(d, "work"), ignore=shutil.ignore_patterns("*.docx"))   # the read gets the text; the Word file also holds deleted passages and names
     if computed and os.path.isdir(computed):
         shutil.copytree(computed, os.path.join(d, "work", "computed"))
     json.dump(settings_for(root, name, names), open(os.path.join(d, "settings.json"), "w", encoding="utf-8"))
     p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_seat", "--dir", d, "--model", model, "--brief", brief],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         cwd=d, **({"creationflags": NOWIN | subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}))
-    return {"name": name, "pid": p.pid, "started": time.time(), "model": model, "effort": EFFORT}
+                         cwd=d, **OWN_GROUP)
+    return {"name": name, "pid": p.pid, "born": born(p.pid), "started": time.time(), "model": model, "effort": EFFORT}
 
 
 def seat_cmd(model, d):
@@ -477,7 +516,7 @@ def seat_cmd(model, d):
 
 def seat(a):
     work, t0, rc = os.path.join(a.dir, "work"), time.time(), -1
-    env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    env = seat_env(os.environ)
     cmd = seat_cmd(a.model, a.dir)
     try:
         with open(a.brief, "rb") as i, open(os.path.join(a.dir, "stream.jsonl"), "wb") as o, \
@@ -503,6 +542,38 @@ def end(pid):
         os.killpg(pid, 9)   # `launch` gave it a group of its own
     except (ProcessLookupError, PermissionError):
         pass
+
+
+def born(pid):
+    """When this process started, in the system's own words; None when it cannot be told. Process numbers are used again, start times are not."""
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = wintypes.HANDLE
+        h = k.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            t = [wintypes.FILETIME() for _ in range(4)]
+            ok = k.GetProcessTimes(wintypes.HANDLE(h), *(ctypes.byref(x) for x in t))
+            return str((t[0].dwHighDateTime << 32) + t[0].dwLowDateTime) if ok else None
+        finally:
+            k.CloseHandle(wintypes.HANDLE(h))
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        pass
+    try:   # macOS has no /proc
+        return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip() or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def running(r):
+    """Does the process this program started still run? One with the same number and another start time is somebody else's."""
+    return alive(r["pid"]) and (not r.get("born") or born(r["pid"]) == r["born"])
 
 
 def alive(pid):
@@ -531,7 +602,7 @@ def status(s, which="reads"):
         if os.path.isfile(p):
             out[r["name"]] = json.load(open(p))
         else:
-            out[r["name"]] = None if alive(r["pid"]) else {"rc": -9, "seconds": 0, "died": True}
+            out[r["name"]] = None if running(r) else {"rc": -9, "seconds": 0, "died": True}
     return out
 
 
@@ -554,7 +625,7 @@ def wait(a):
 def stop(a):
     s = state(a.out)
     for r in s["reads"] + (s.get("seconds") or []):
-        if not os.path.isfile(os.path.join(s["root"], r["name"], "done.json")) and alive(r["pid"]):
+        if not os.path.isfile(os.path.join(s["root"], r["name"], "done.json")) and running(r):
             end(r["pid"])
             print("stopped", r["name"])
 
@@ -636,12 +707,24 @@ def as_row(item, rid):
 
 
 def stream_facts(path, work):
-    """(final message, cost, breaches). A breach is any tool call that worked and was not a file tool inside the
+    """(final message, cost, breaches). A breach is any tool call that was not refused and was not a file tool inside the
     read's own folder. No log, or a log without a final result, is itself a breach: an unaudited read is not sealed."""
     if not os.path.isfile(path):
         return "", None, ["no log of what it opened"]
     result, cost, calls, bad, finished = "", None, {}, [], False
-    w = os.path.normcase(os.path.abspath(work))
+
+    def way_out(name, inp):
+        """The first place in a call that lies outside the read's folder once links are followed. What a call names is checked, whether or not anything came back."""
+        at = inp.get("path") or "."
+        for p in (v for k, v in inp.items() if isinstance(v, str) and v and re.search(r"path$", k)):   # a name, in which [ and * mean themselves
+            if not inside(os.path.join(work, os.path.expanduser(p)), work):
+                return p
+        for p in (x for g in (inp.get("glob"), inp.get("pattern") if name == "Glob" else None) if isinstance(g, str) and g for x in (g, os.path.join(at, g))):
+            fixed = re.split(r"[*?\[{]", p, maxsplit=1)
+            up = len(fixed) > 1 and ".." in re.split(r"[/\\{},]", p[len(fixed[0]):])   # a step up behind a wildcard can lead anywhere
+            fixed = p if len(fixed) == 1 else os.path.dirname(fixed[0]) or "."   # up to the first wildcard
+            if up or not inside(os.path.join(work, os.path.expanduser(fixed)), work):
+                return p
     for line in open(path, encoding="utf-8", errors="replace"):
         try:
             ev = json.loads(line)
@@ -660,12 +743,14 @@ def stream_facts(path, work):
                 if name not in SEAT_TOOLS:
                     calls[b["id"]] = f"tool {name}"
                     continue
-                for p in (inp.get("file_path"), inp.get("path"), inp.get("pattern") if name == "Glob" else None):
-                    full = os.path.normcase(os.path.abspath(os.path.join(work, os.path.expanduser(p)))) if p else w
-                    if full != w and not full.startswith(w + os.sep):
-                        calls[b["id"]] = f"{name} {p}"
-            elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls and not b.get("is_error"):
-                bad.append(calls[b["tool_use_id"]])
+                p = way_out(name, inp) if isinstance(inp, dict) else "(unreadable call)"
+                if p:
+                    calls[b["id"]] = f"{name} {p}"
+            elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls:
+                what = calls.pop(b["tool_use_id"])
+                if not b.get("is_error"):   # a refused call opened nothing
+                    bad.append(what)
+    bad += [f"{x} (its log does not say how that ended)" for x in calls.values()]
     return result, cost, bad if finished else bad + ["its log has no final result"]
 
 
@@ -698,7 +783,16 @@ def unusable(s, r, rc):
     seen = opened(log, work)
     shut = [f["name"] for f in main if not {os.path.normcase(f[k]).replace(os.sep, "/") for k in ("text", "pdf") if f.get(k)} & seen]
     why = f"exit {rc}" if rc else "not sealed: " + "; ".join(breach[:3]) if breach else f"it never opened the manuscript ({', '.join(shut)})" if shut else None
+    if not why and r.get("kind") == "original" and all(f["name"] in unopened(s, r) for f in s.get("files") or [] if f["role"] == "target"):
+        why = "it never opened the original article"
     return why, served(log) or r["model"]
+
+
+def unopened(s, r):
+    """The documents of the package this read never opened or searched by name, from its log. That one was opened does not say how much of it was read."""
+    d = os.path.join(s["root"], r["name"])
+    seen = {x.lower() for x in opened(os.path.join(d, "stream.jsonl"), os.path.join(d, "work"), ("Read", "Grep"))}
+    return [f["name"] for f in s.get("files") or [] if not {f[k].lower() for k in ("text", "pdf") if f.get(k)} & seen]
 
 
 def pages_seen(path, files):
@@ -758,19 +852,34 @@ def corpus(pkg):
     return out
 
 
+def whole(x):
+    """A pattern for these words where a number at either end is the whole number: `N = 10` is no quote of `N = 100`, nor `.30` of `-.30`."""
+    head = r"(?<![\d.])(?<![^\d\w)\]]-)(?<!^-)" if re.match(r"\.?\d", x) else ""
+    tail = r"(?!\d)(?!\.\d)(?!,\d{3}(?!\d))" if re.search(r"\d$", x) else ""
+    return head + re.escape(x) + tail
+
+
 def quote_found(q, texts):
     parts = [flat(x).strip(" \"'") for x in re.split(r"\s*(?:\.\.\.|\u2026|\n|\[para \d+\])\s*", str(q or ""))]   # reads copy the locator too
-    parts = [x for x in parts if x]
+    parts = [re.compile(whole(x)) for x in parts if x]
 
     def in_order(t):   # "N = 90 ... N = 100" is not a quote of "N = 100. N = 90."
         at = 0
         for x in parts:
-            at = t.find(x, at)
-            if at < 0:
+            m = x.search(t, at)
+            if not m:
                 return False
-            at += len(x)
+            at = m.end()
         return True
     return bool(parts) and any(in_order(t) for t in texts)
+
+
+def ends(x, y):
+    """First and last paragraph of a printed range: "112-15" is 112 to 115, "9-5" is 5 to 9."""
+    x, y = str(x), str(y or x)
+    if int(y) < int(x) and len(y) < len(x):
+        y = x[:len(x) - len(y)] + y
+    return tuple(sorted((int(x), int(y))))
 
 
 def paras_of(where):
@@ -778,8 +887,8 @@ def paras_of(where):
     out = set()
     for m in re.finditer(r"(?i)\bparas?(?:graphs?)?\.?\s*((?:\d+(?:\s*(?:-|\u2013|to)\s*\d+)?(?:\s*(?:,|/|;|&|and)\s*(?:paras?\s*)?)?)+)", str(where or "")):
         for x, y in re.findall(r"(\d+)(?:\s*(?:-|\u2013|to)\s*(\d+))?", m.group(1)):
-            lo, hi = int(x), int(y or x)
-            out |= set(range(lo, hi + 1)) if 0 <= hi - lo <= 200 else {lo, hi}
+            lo, hi = ends(x, y)
+            out |= set(range(lo, min(hi, lo + 50_000) + 1))   # no manuscript is longer, and a slip of the pen fills no memory
     return out
 
 
@@ -803,7 +912,7 @@ def places_of(where, doc):
             cur = m.group(1)[0].lower()
             continue
         for x, y in re.findall(r"(\d+)(?:\s*(?:-|\u2013|to)\s*(\d+))?", m.group(2)):
-            pl = ((m.group(3) or cur)[0].lower(), int(x), max(int(x), int(y or x)))
+            pl = ((m.group(3) or cur)[0].lower(), *ends(x, y))
             if pl not in out:
                 out.append(pl)
     return out or [("p", 0, 0)]
@@ -845,7 +954,7 @@ def gathered(s, st, texts, raw=None):
         rows = [] if why else [as_row(f, f"{n.upper()}-{i:03d}") for i, f in enumerate(items, 1)]
         reads.append({"read": n, "asked": r["model"], "model": answered, "effort": r.get("effort"), "output_tokens": tokens_out(os.path.join(d, "stream.jsonl")),
                       "program": served(os.path.join(d, "stream.jsonl"), "claude_code_version"), "seconds": st[n]["seconds"], "usd_equivalent": cost,
-                      "status": "refused: " + why if why else "ok", "findings": len(rows), "parsed": how, "coverage": cov, "kind": r.get("kind") or "plain",
+                      "status": "refused: " + why if why else "ok", "findings": len(rows), "parsed": how, "coverage": cov, "kind": r.get("kind") or "plain", "not_opened": unopened(s, r),
                       **({"original_pages": pages_seen(os.path.join(d, "stream.jsonl"), s.get("files") or [])} if r.get("kind") == "original" else {})})
         for row in rows:
             row["quote_ok"] = quote_found(row["quote"], ms)
@@ -891,7 +1000,8 @@ def collect(a):
 # ---------------------------------------------------------------- decisions
 def nums(t):
     """The values in a text, .45 = 0.45 and with their sign; a place (`para 12`, `Tables 3 and 4`) is not a value."""
-    t = re.sub(r"\b(?:para|paragraph|table|figure|row|column|line|page)s?\.? *\d+(?![\d.]*\.\d)(?:[-/]\d+)*", " ", flat(str(t or "")))
+    t = re.sub(r"\b(?:paras|paragraphs|tables|figures|rows|columns|lines|pages)\.? *\d+(?:(?: *, *|[-/])\d+)* *(?:and|&) *\d+(?![\d.]*\.\d)", " ", flat(str(t or "")))
+    t = re.sub(r"\b(?:para|paragraph|table|figure|row|column|line|page)s?\.? *\d+(?![\d.]*\.\d)(?:[-/]\d+)*", " ", t)
     return {re.sub(r"^(-?)0+(?=\.)", r"\1", x) for x in re.findall(r"(?<![\w.\])])-?(?:\d+(?:\.\d+)?|\.\d+)|\d+(?:\.\d+)?|\.\d+", t)}
 
 
@@ -1198,7 +1308,7 @@ def other_model(given, decided_by):
     """The model for `second`: never the one that made the decisions."""
     if not CLAUDE.search(decided_by):
         raise Refused("say in the decisions file which model made the decisions (`decided_by: opus`): the second opinion has to come from another one")
-    choice = [given] if given else [os.environ.get("MV_SECOND_MODEL") or config.get("second_model"), *config.get("read_models")]
+    choice = [given] if given else [x for x in (os.environ.get("MV_SECOND_MODEL") or config.get("second_model"), *config.get("read_models")) if x]
     pick = next((m for m in choice if family(m) != family(decided_by)), None)
     if not pick:
         raise Refused(f"{given} is the same model as the one that made the decisions ({decided_by}); name another with --model")
@@ -1217,8 +1327,7 @@ def opinion(a, kind, need, render, done):
     if not todo:
         print("nothing to check: " + done)
         return 0
-    if kind == "second":
-        a.model = other_model(a.model, D["decided_by"])
+    a.model = other_model(a.model, D["decided_by"]) if kind == "second" else a.model or config.careful_model()   # these two judge words that are given to them, not a decision, so any model may
     want = {i: digest(i, w, group(i, D, pool)) for i, w in todo.items()}
     runs = [r for r in s["seconds"] if r.get("want") == want and r.get("kind") == kind]
     if len(runs) < READERS[kind]:   # none yet, or a launch that broke off half way: one reader never answers for two
@@ -1275,6 +1384,12 @@ def opinion(a, kind, need, render, done):
     return 0
 
 
+def never_opened(rd):
+    """Documents of the package that no usable read opened."""
+    lists = [set(r.get("not_opened") or []) for r in rd["reads"] if r["status"] == "ok"]
+    return sorted(set.intersection(*lists)) if lists else []
+
+
 def letters(k):
     return (letters(k // 26 - 1) if k >= 26 else "") + "abcdefghijklmnopqrstuvwxyz"[k % 26]
 
@@ -1285,6 +1400,7 @@ def build(a):
     texts = corpus(os.path.join(s["root"], "package")) if os.path.isdir(s["root"]) else {}
     if not texts:
         errs.append("the package text is gone, so no quote can be checked")
+    errs += [f"{f} was changed after `prepare`: the reads and the paragraph numbers belong to the earlier version; prepare a new run, or put the earlier file back" for f in changed_since(s)]
 
     def sourced(x, who):
         f = str(x.get("evidence_file") or "").replace("\\", "/")
@@ -1355,14 +1471,14 @@ def build(a):
         errs.append(f"{len(left)} finding(s) nobody decided on ({sum(pool[i]['severity'] == 'must' for i in left)} must): {', '.join(left)}")
     for n, x in enumerate(D["added"], 1):
         if not isinstance(x, dict) or not all(str(x.get(k) or "").strip() for k in ("source", "severity", "doc", "where", "quote", "claim", "fix")) \
-                or x["severity"] not in SEV:
-            errs.append(f"added #{n}: needs source, severity (must/should/nice), doc, where, quote, claim, fix")
+                or x["severity"] not in SEV or x["doc"] not in ("main", "supplementary", "both"):
+            errs.append(f"added #{n}: needs source, severity (must/should/nice), doc (main/supplementary/both), where, quote, claim, fix")
         else:
             sourced(x, f"added #{n}")
             if texts and not quote_found(x["quote"], ms):
                 errs.append(f"added #{n}: its quote is not in the manuscript as written")
     made, lines, thin = [], [], False
-    if rd.get("wanted_plain", 0) > 1 or os.path.isfile(os.path.join(a.out, "items.yaml")):   # one read alone ends INCONCLUSIVE whatever the programs say
+    if "row" in D and (max(rd.get("wanted_plain") or 0, kinds.count("plain")) > 1 or os.path.isfile(os.path.join(a.out, "items.yaml"))):   # one read alone ends INCONCLUSIVE whatever the programs say; reads added later count too
         import item_list
         more, made, lines, thin = item_list.plan(a.out, D, pool, rd)
         errs += more
@@ -1429,8 +1545,9 @@ def build(a):
     files = sorted({str(f) for r in rd["reads"] if isinstance(r.get("coverage"), dict) for f in (r["coverage"].get("examined") or [])})
     p, old, block = os.path.join(a.out, "FINDINGS-FINAL.yaml"), None, None
     models = families(rd["reads"])
-    limit = "INCONCLUSIVE" if len(models) < 2 else "PARTIAL" if short or thin or any(r["ship"] == "comment" and r["severity"] == "must" for r in final) else None
-    if lines or limit == "INCONCLUSIVE":
+    shut = never_opened(rd)
+    limit = "INCONCLUSIVE" if len(models) < 2 else "FAIL" if any(r["ship"] == "tracked" and r["severity"] == "must" for r in final) else "PARTIAL" if shut or short or thin or any(r["ship"] == "comment" and r["severity"] == "must" for r in final) else None
+    if lines or shut or limit == "INCONCLUSIVE":
         import item_list
         block = item_list.coverage(lines, rd)
         open(os.path.join(a.out, "COVERAGE.md"), "w", encoding="utf-8").write(block + "\n")
@@ -1451,6 +1568,10 @@ def build(a):
               ("; a must-fix is among them, so the verdict is at most PARTIAL" if any(r["severity"] == "must" for r in un) else ""))
     if short:
         print(f"fewer usable reads than asked for ({', '.join(refused)} refused): the verdict is at most PARTIAL")
+    if shut:
+        print(f"no usable read opened {', '.join(shut)}: the verdict is at most PARTIAL")
+    if limit == "FAIL":
+        print("a must-fix error was found in the authors' version, so the verdict is FAIL")
     if block:
         print("wrote COVERAGE.md: copy it unchanged to the top of ISSUES.md" + ("; it names something that was not checked, so the verdict is at most PARTIAL" if thin else ""))
     code = sum("code_edit" in x for r in final for x in r["actions"])
@@ -1577,18 +1698,24 @@ def delivered(a):
     issues = open(a.issues, encoding="utf-8").read()
     block, limit = ((load(listed).get("coverage") or {}).get(k) for k in ("block", "verdict_limit"))
     given = set()
-    for f in dict.fromkeys([a.issues, os.path.join(os.path.dirname(os.path.abspath(a.issues)), "VERDICT.md")]) if limit else []:
+    for f in dict.fromkeys([a.issues, os.path.join(os.path.dirname(os.path.abspath(a.issues)), "VERDICT.md")]):
         said = stated(open(f, encoding="utf-8").read()) if os.path.isfile(f) else set()
         given |= said
         if said - ALLOWED.get(limit, said):
-            errs.append(f"{os.path.basename(f)}: says verdict={'/'.join(sorted(said))}, but this run allows at most {limit} (see COVERAGE.md)")
-    if limit and not given:
-        errs.append(f"{os.path.basename(a.issues)}: gives no verdict; this run allows at most {limit}: write verdict={limit}")
+            errs.append(f"{os.path.basename(f)}: says verdict={'/'.join(sorted(said))}, but this run allows at most {limit} (see COVERAGE.md)" if limit != "FAIL" else
+                        f"{os.path.basename(f)}: says verdict={'/'.join(sorted(said))}, but a must-fix error is in the final list, so the verdict is FAIL")
+        elif len(said) > 1:
+            errs.append(f"{os.path.basename(f)}: gives more than one verdict: {', '.join(sorted(said))}")
+    if len(given) != 1 and not any("verdict" in e for e in errs):
+        errs.append(f"{os.path.basename(a.issues)}: gives no verdict; " + (f"this run allows at most {limit}: write verdict={limit}" if limit else "write verdict=PASS, FAIL, PARTIAL or INCONCLUSIVE") if not given else
+                    f"ISSUES.md and VERDICT.md disagree: {', '.join(sorted(given))}")
     if block:
         import item_list
         if " ".join(block.split()) not in " ".join(issues.split()):
             errs.append(f"{os.path.basename(a.issues)}: the block in COVERAGE.md is missing or was changed; copy it in unchanged")
-        errs += item_list.check_copies(a.out, [c for c in (re.sub(r"\.delivery\.json$", "", p) for p in a.delivery) if os.path.isfile(c)])
+    if a.delivery:   # the Word files themselves, whatever the record beside them says
+        import item_list
+        errs += item_list.check_copies(a.out, {c: json.load(open(c + ".delivery.json", encoding="utf-8"))["edits"] for c in (re.sub(r"\.delivery\.json$", "", p) for p in a.delivery) if os.path.isfile(c)})
     by_other = folded(a.out)
     for d in ("main", "supplementary"):
         p = os.path.join(a.out, f"fold-{d}.json")
@@ -1604,7 +1731,7 @@ def delivered(a):
             errs.append(f"read(s) {', '.join(late)} were started after the last collect; run wait, collect and build again")
     named = set(re.findall(r"F-\d{3,}", issues))
     known = {q for f in final for x in f["actions"] for q in x["places"]}
-    errs += [f"{k}: an edit in the copy that is no place in the final list" for k, _ in edits
+    errs += [f"{k}: an edit in the copy that is no place in the final list (ids of the form F-<number> belong to the final list; name an edit of your own differently, such as M-321)" for k, _ in edits
              if re.match(r"F-\d", k) and not any(at_place(k, q) for q in known)]
     n = there = 0
     for f in final:
@@ -1624,6 +1751,8 @@ def delivered(a):
                     waived.append(f"{label}: {why}")
                     if q not in issues and x["id"] not in issues:
                         errs.append(f"{label}: waived, but {os.path.basename(a.issues)} does not name it")
+                    elif flat(why) not in flat(issues):
+                        errs.append(f"{label}: waived, but {os.path.basename(a.issues)} does not give the reason: {why[:80]!r}")
                 elif not got:
                     errs.append(f"{label}: in no -AI copy (if another edit makes this correction, say so with `fold`): {str(x['quote'])[:60]!r} {str(x['fix'])[:80]!r}")
                 elif f["ship"] == "tracked" and not changed:
@@ -1645,6 +1774,9 @@ def clean(a):
     mark = os.path.join(root, "OWNER.json")
     if not os.path.isdir(root):
         return
+    if os.path.basename(root) != os.path.basename(os.path.normpath(s["root"])) or not inside(root, os.path.dirname(os.path.normpath(s["root"]))) or \
+            os.path.isfile(mark) and json.load(open(mark)).get("made") != s.get("made"):   # a link to a folder elsewhere, or the folder of another run
+        raise Refused(f"this folder was not made by this run, not deleting: {root}")
     if not re.fullmatch(r"mvread-[0-9a-f]{10}", os.path.basename(root)) or not os.path.isfile(mark) or \
             os.path.normcase(json.load(open(mark))["out"]) != os.path.normcase(os.path.abspath(a.out)):
         raise Refused(f"this folder was not made by this run, not deleting: {root}")
@@ -1668,13 +1800,13 @@ def main(argv=None):
     P["start"].add_argument("--add", action="store_true")
     P["start"].add_argument("--original", action="store_true", help="with --add: one more read against the original article")
     P["prepare"].add_argument("--no-target", help="why no original article is given: the paper has none, or where it was looked for")
-    P["start"].add_argument("--model", help=f"one model, or a list used in turn (default {MODELS})")
+    P["start"].add_argument("--model", help="one model, or a list used in turn (default: the setting read_models)")
     P["wait"].add_argument("--timeout", type=float, default=540)
     for n in ("second", "covered", "wording", "build"):
         P[n].add_argument("--decisions", required=True)
     P["second"].add_argument("--model", help="default: the setting second_model, or the first of read_models that did not make the decisions")
-    P["covered"].set_defaults(model="opus")   # not a choice: it finds more lost points than a smaller model
-    P["wording"].set_defaults(model="opus")
+    for n in ("covered", "wording"):
+        P[n].add_argument("--model", help="default: the setting careful_model, or opus if you use it: it finds more lost points than a smaller model")
     for n in ("second", "covered", "wording"):
         P[n].add_argument("--timeout", type=float, default=540)
     P["build"].add_argument("--accept-refused", action="store_true")

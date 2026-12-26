@@ -13,7 +13,7 @@ R = importlib.util.module_from_spec(spec)
 sys.modules["open_read"] = R   # item_list.py imports it by this name
 spec.loader.exec_module(R)
 PAPER = "[para 1] We recruited 100 people.\n[para 2] The mean was 5.2 (SD = 1.1).\n[para 3] Fine text here.\n"
-OUTPUT = "N = 100. N = 90.\nmean 5.4 sd 1.1\n"
+OUTPUT = "N = 100. N = 90.\nmean 5.4 sd 1.1\nt(97) = 2.21, p = .032\nt(96) = 1.10\n"
 
 
 def F(sev="must", para=1, quote="We recruited 100 people.", claim="N is 90", fix="'100' -> '90'", **k):
@@ -47,8 +47,9 @@ def ws(tmp_path, monkeypatch, capsys):
         def state(self):
             return json.load(open(os.path.join(self.out, "state.json"), encoding="utf-8"))
 
-        def read(self, content, rc=0, message="done", log=True, calls=(("Read", {"file_path": "01-manuscript/paper.txt"}),), model="opus", kind="plain"):
+        def read(self, content, rc=0, message="done", log=True, calls=None, model="opus", kind="plain"):
             s = self.state()
+            calls = [("Read", {"file_path": f["text"]}) for f in s["files"]] if calls is None else calls
             n = f"r{len(s['reads']) + 1}"
             d = os.path.join(s["root"], n)
             os.makedirs(os.path.join(d, "work"))
@@ -75,6 +76,7 @@ def ws(tmp_path, monkeypatch, capsys):
 
         auto_cover = True
         auto_words = True
+        auto_items = True
 
         def build(self, dec, *extra):
             if self.auto_cover and hasattr(R, "covered"):
@@ -89,6 +91,9 @@ def ws(tmp_path, monkeypatch, capsys):
                 ids = [x["id"] for x in self.pool()] if state_ else []
                 self.second_says("\n".join(f"{i}: AGREE - fine" for i in ids + [f"A{n}" for n in range(1, 9)]), dec, cmd="wording")
                 monkeypatch.setattr(R, "launch", real)
+            items = os.path.join(self.out, "items.yaml")
+            if self.auto_items and not os.path.isfile(items):   # what the programs list is not the subject here
+                R.dump({"numbers": [], "checks": [], "figures": [], "links": [], "intervals": [], "limits": [], "not_run": [], "output": True}, items)
             return self.decide("build", dec, *extra)
 
         def final(self):
@@ -595,7 +600,7 @@ def test_bug_delivery_is_checked_place_by_place(ws):   # many findings reached f
 
     def go(edits, issues="F-001 F-002", waive=None, copy=True, **k):
         if copy:
-            docx(ws.tmp / "x.docx", "<w:p><w:r><w:t>Text.</w:t></w:r></w:p>")
+            docx(ws.tmp / "x.docx", "<w:p><w:r><w:t>Text.</w:t></w:r></w:p>", "".join(f'<w:comment w:id="{n}"><w:p><w:r><w:t>[AI | TIER 1 | {k}] why</w:t></w:r></w:p></w:comment>' for n, k in enumerate(edits)))
         (ws.tmp / "x.docx.delivery.json").write_text(json.dumps({"edits": edits, "self_check": "ok", "failed": [], **k}))
         cover = os.path.join(ws.out, "COVERAGE.md")
         (ws.tmp / "I.md").write_text((open(cover, encoding="utf-8").read() if os.path.isfile(cover) else "") + "\nverdict=INCONCLUSIVE\n" + issues, encoding="utf-8")
@@ -626,7 +631,7 @@ def test_bug_delivery_is_checked_place_by_place(ws):   # many findings reached f
     os.utime(ws.tmp / "I.md", (1, 1))
     rc, out = ws.run("delivered", "--delivery", ws.tmp / "x.docx.delivery.json", "--issues", ws.tmp / "I.md")
     assert "I.md: written before" in out
-    rc, out = go(less("F-001-a-s7"), "F-001 F-002; F-001-a-s7 nothing to change", waive=w)
+    rc, out = go(less("F-001-a-s7"), "F-001 F-002; F-001-a-s7 only cited as the source", waive=w)
     assert rc == 0 and "only cited as the source" in out, out
     assert not os.path.exists(root)
 
@@ -967,7 +972,7 @@ def test_an_unsettled_serious_finding_allows_no_pass(ws, said, refused):
 @pytest.mark.parametrize("args,warns", [(("--n", 1), True), (("--n", 2), False), (("--n", 2, "--model", "opus"), True), (("--n", 2, "--model", "opus,sonnet"), False)])
 def test_start_warns_when_one_model_does_all(ws, monkeypatch, args, warns):
     monkeypatch.setattr(R, "launch", lambda root, name, names, model, brief, computed=None: {"name": name, "pid": 0, "started": 0, "model": model})
-    monkeypatch.setattr(R, "MODELS", "opus,sonnet")
+    monkeypatch.setenv("MV_READ_MODEL", "opus,sonnet")
     ws.prepare()
     assert ("WARNING" in ws.run("start", *args)[1]) == warns
 
@@ -1021,3 +1026,250 @@ def test_the_same_words_at_a_second_place_are_a_second_finding(ws, second, n):
     ws.read([F()], message=yaml.safe_dump({"findings": [F(**{}) | second]}))
     ws.run("collect")
     assert len(ws.pool()) == n
+
+
+# ---------------------------------------------------------------- audit of version 1.0.0
+def verdict(ws, said, block="", extra=""):
+    docx(ws.tmp / "x.docx", "<w:p><w:r><w:t>Text.</w:t></w:r></w:p>")
+    (ws.tmp / "x.docx.delivery.json").write_text(json.dumps({"edits": {}, "self_check": "ok", "failed": []}))
+    (ws.tmp / "I.md").write_text(f"{block} F-001 F-002 {extra}\n{said}\n", encoding="utf-8")
+    return ws.run("delivered", "--delivery", ws.tmp / "x.docx.delivery.json", "--issues", ws.tmp / "I.md")[1]
+
+
+def cover(ws):
+    p = os.path.join(ws.out, "COVERAGE.md")
+    return open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+
+
+def two_models(ws, dec=None, files=None):
+    ws.prepare()
+    ws.read([F()], calls=files)
+    ws.read([F("nice", 2, "The mean was 5.2", "wording")], model="sonnet", calls=files)
+    assert ws.run("collect")[0] == 0
+    rc, out = ws.build(dec or {"confirmed": ["R1-001", "R2-001"]})
+    assert rc == 0, out
+    return cover(ws)
+
+
+@pytest.mark.parametrize("said,ok", [("verdict=PASS", False), ("verdict=PARTIAL", False), ("verdict=FAIL", True), ("", False), ("verdict=FAIL\n\nverdict=PASS", False),
+                                     ("**Verdict:** PASS", False), ("The verdict is PASS", False), ("| Verdict | PASS |", False), ("## Verdict\nPASS", False)])
+def test_a_must_fix_that_ships_means_fail_however_it_is_written(ws, said, ok):
+    out = verdict(ws, said, two_models(ws))
+    assert ("verdict" not in out) == ok, out
+
+
+def test_a_report_without_a_verdict_is_not_finished(ws):
+    ws.prepare()
+    ws.read([F("nice", 2, "The mean was 5.2", "wording")])
+    ws.read([F("nice", 2, "The mean was 5.2", "wording")], model="sonnet")
+    ws.run("collect")
+    ids = [x["id"] for x in ws.pool()]
+    assert ws.build({"confirmed": ids})[0] == 0
+    assert "gives no verdict" in verdict(ws, "All is well.", cover(ws)) and "verdict" not in verdict(ws, "verdict=PASS", cover(ws))
+
+
+@pytest.mark.parametrize("opens,capped", [(["01-manuscript/paper.txt"], True), (["01-manuscript/paper.txt", "02-analysis/out.txt"], False)])
+def test_a_document_no_read_opened_allows_no_pass(ws, opens, capped):
+    ws.prepare()
+    for m in ("opus", "sonnet"):
+        ws.read([F("nice", 2, "The mean was 5.2", "wording")], model=m, calls=[("Read", {"file_path": x}) for x in opens])
+    ws.run("collect")
+    assert ws.build({"confirmed": [x["id"] for x in ws.pool()]})[0] == 0
+    assert ("no read opened out" in cover(ws)) == capped
+    assert ("allows at most PARTIAL" in verdict(ws, "verdict=PASS", cover(ws))) == capped
+
+
+def test_several_reads_without_the_programs_list_do_not_build(ws):
+    ws.prepare()
+    ws.read([F()])
+    ws.read([F("nice", 2, "The mean was 5.2", "wording")], model="sonnet")
+    ws.run("collect")
+    ws.auto_items = False
+    rc, out = ws.build({"confirmed": ["R1-001", "R2-001"]})
+    assert rc != 0 and "item_list" in out
+
+
+def test_a_manuscript_changed_after_prepare_is_noticed(ws):
+    ready(ws)
+    (ws.tmp / "paper.txt").write_text(PAPER.replace("Fine", "New"), encoding="utf-8")
+    rc, out = ws.build({"confirmed": ["R1-001", "R1-002"]})
+    assert rc == 1 and "paper.txt was changed after `prepare`" in out
+
+
+@pytest.mark.parametrize("n", [0, -1])
+def test_no_reads_is_no_start(ws, n):
+    ws.prepare()
+    rc, out = ws.run("start", "--n", n)
+    assert rc != 0 and "1 or more" in out
+
+
+def test_a_waiver_gives_its_reason_to_the_authors(ws):
+    ready(ws, [F()])
+    assert ws.build({"confirmed": ["R1-001"]})[0] == 0
+    w = ws.tmp / "w.yaml"
+    w.write_text("F-001-a: it is only cited as the source\n", encoding="utf-8")
+
+    def said(extra):
+        verdict(ws, "verdict=FAIL", cover(ws), extra)
+        return ws.run("delivered", "--delivery", ws.tmp / "x.docx.delivery.json", "--issues", ws.tmp / "I.md", "--waive", w)[1]
+    assert "does not give the reason" in said("F-001-a waived") and "does not give the reason" not in said("F-001-a waived: It is only cited as the source.")
+
+
+@pytest.mark.parametrize("q,text,ok", [("N = 10", "N = 100", False), ("N = 100", "N = 100.", True), (".30", "r = -.30", False), ("-.30", "r = -.30", True), ("5.4", "15.4", False), ("5", "5.4", False),
+                                       ("1", "1,000", False), ("100", "100, 200", True), ("p = .03", "p = .032", False), ("30", "20-30", True), ("30", "n30", True)])
+def test_a_quoted_number_is_the_whole_number(q, text, ok):
+    assert R.quote_found(q, [R.flat(text)]) == ok
+
+
+@pytest.mark.parametrize("t,want", [("Tables 3 and 4", set()), ("Figures 2, 3 and 5", set()), ("Table 3 shows 4 groups", {"4"}), ("N = 90", {"90"})])
+def test_the_number_of_a_table_is_no_result(t, want):
+    assert R.nums(t) == want
+
+
+@pytest.mark.parametrize("where,first,last", [("paras 9-5", 5, 9), ("paras 112-15", 112, 115), ("paras 1-9999", 1, 9999), ("para 7", 7, 7)])
+def test_both_readings_of_a_range_agree(where, first, last):
+    assert R.places_of(where, "main") == [("m", first, last)]
+    got = R.paras_of(where)
+    assert (min(got), max(got), len(got)) == (first, last, last - first + 1)
+
+
+# ---- what a read may see, and how its log proves it
+@pytest.mark.parametrize("call,out", [
+    (("Grep", {"pattern": "x", "glob": "../*"}), True), (("Glob", {"pattern": "../../**"}), True), (("Glob", {"pattern": "**/*.txt"}), False),
+    (("Grep", {"pattern": "\\d+/\\d+", "path": "01-manuscript"}), False), (("Read", {"file_path": "../OWNER.json"}), True), (("Read", {"file_path": "~/.claude/settings.json"}), True)])
+def test_every_way_a_call_names_a_place_is_checked(ws, call, out):
+    ws.prepare()
+    ws.read([F()], calls=[("Read", {"file_path": "01-manuscript/paper.txt"}), call])
+    ws.run("collect")
+    st = yaml.safe_load(open(os.path.join(ws.out, "reads.yaml"), encoding="utf-8"))["reads"][0]["status"]
+    assert (st != "ok") == out, st
+
+
+def test_a_link_out_of_the_folder_is_a_way_out(ws, tmp_path):
+    (tmp_path / "w" / "sub").mkdir(parents=True)
+    (tmp_path / "secret").mkdir()
+    try:
+        os.symlink(tmp_path / "secret", tmp_path / "w" / "sub" / "l", target_is_directory=True)
+    except OSError:
+        import subprocess
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "w" / "sub" / "l"), str(tmp_path / "secret")], capture_output=True, creationflags=R.NOWIN)
+    with open(tmp_path / "s.jsonl", "w", encoding="utf-8") as fh:
+        log_calls(fh, [("Read", {"file_path": "sub/l/key.txt"})])
+        fh.write(json.dumps({"type": "result", "result": "x"}) + "\n")
+    assert R.stream_facts(str(tmp_path / "s.jsonl"), str(tmp_path / "w"))[2]
+
+
+def test_a_call_whose_end_is_not_in_the_log_is_not_taken_on_trust(tmp_path):
+    call = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": "../x"}}]}}
+    (tmp_path / "s.jsonl").write_text(json.dumps(call) + "\n" + json.dumps({"type": "result", "result": "x"}) + "\n", encoding="utf-8")
+    assert "does not say how that ended" in R.stream_facts(str(tmp_path / "s.jsonl"), str(tmp_path))[2][0]
+
+
+def test_the_environment_cannot_replace_the_rules_of_a_read(tmp_path, monkeypatch):
+    loose = tmp_path / "loose.json"
+    loose.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MV_READ_SETTINGS", str(loose))
+    deny = R.settings_for(str(tmp_path / "root"), "r1", ["r1"])["permissions"]["deny"]
+    assert any(".claude" in x for x in deny) and any(x.endswith("*.json)") for x in deny)
+
+
+def test_the_word_file_with_its_deleted_words_stays_out_of_the_reads(tmp_path, monkeypatch):
+    p = tmp_path / "package" / "01-manuscript"
+    p.mkdir(parents=True)
+    for n in ("a.docx", "a.txt"):
+        (p / n).write_text("x", encoding="utf-8")
+
+    class P:
+        pid = 0
+
+        def __init__(self, *a, **k):
+            pass
+    monkeypatch.setattr(R.subprocess, "Popen", P)
+    monkeypatch.setattr(R, "born", lambda pid: None)
+    R.launch(str(tmp_path), "r1", ["r1"], "opus", "b")
+    assert os.listdir(tmp_path / "r1" / "work" / "01-manuscript") == ["a.txt"]
+
+
+def test_a_read_gets_no_key_of_another_program():
+    env = {"PATH": "p", "GITHUB_TOKEN": "x", "OPENAI_API_KEY": "x", "ANTHROPIC_API_KEY": "x", "DB_PASSWORD": "x", "AWS_SECRET_ACCESS_KEY": "x", "CLAUDE_CODE_OAUTH_TOKEN": "own", "CLAUDE_CONFIG_DIR": "c"}  # hard-rule-ok: a fixture, the test proves these are taken away
+    assert R.seat_env(env) == {"PATH": "p", "CLAUDE_CODE_OAUTH_TOKEN": "own", "CLAUDE_CONFIG_DIR": "c"}
+    assert "AWS_SECRET_ACCESS_KEY" in R.seat_env({**env, "CLAUDE_CODE_USE_BEDROCK": "1"})
+
+
+def test_reads_are_not_put_where_they_may_not_look(ws, monkeypatch):
+    real = R.config.get
+    monkeypatch.setattr(R.config, "get", lambda k: [str(ws.tmp)] if k == "private_folders" else real(k))
+    rc, out = ws.prepare()
+    assert rc != 0 and "MV_READS_ROOT" in out and not (ws.tmp / "reads").exists()
+
+
+def test_a_process_number_used_again_is_not_ours():
+    me = os.getpid()
+    assert R.born(me) and R.running({"pid": me, "born": R.born(me)}) and not R.running({"pid": me, "born": "1"})
+
+
+def test_clean_leaves_the_folder_of_another_run_alone(ws):
+    ws.prepare()
+    root = ws.state()["root"]
+    own = os.path.join(root, "OWNER.json")
+    json.dump({**json.load(open(own)), "made": "another"}, open(own, "w"))
+    rc, out = ws.run("clean")
+    assert rc != 0 and "not deleting" in out and os.path.isdir(root)
+
+
+def test_a_broken_settings_file_does_not_stop_the_cleaning(ws, monkeypatch):
+    ws.prepare()
+    root = ws.state()["root"]
+    bad = ws.tmp / "config.yaml"
+    bad.write_text("read_models: [opus]\n", encoding="utf-8")
+    monkeypatch.setenv("MV_CONFIG", str(bad))
+    assert ws.run("clean")[0] == 0 and not os.path.exists(root)
+
+
+def test_the_read_of_the_original_has_to_open_it(ws):
+    (ws.tmp / "orig.txt").write_text("The original found d = 0.50.\n", encoding="utf-8")
+    ws.prepare("--target", ws.tmp / "orig.txt")
+    ws.read([F()], kind="original", calls=[("Read", {"file_path": "01-manuscript/paper.txt"})])
+    ws.run("collect")
+    assert "never opened the original article" in yaml.safe_load(open(os.path.join(ws.out, "reads.yaml"), encoding="utf-8"))["reads"][0]["status"]
+
+
+def test_the_careful_reads_use_a_model_the_user_has(ws, monkeypatch):
+    cfg = ws.tmp / "config.yaml"
+    cfg.write_text("read_models: [sonnet, haiku]\nsecond_model: haiku\n", encoding="utf-8")
+    monkeypatch.setenv("MV_CONFIG", str(cfg))
+    monkeypatch.delenv("MV_READ_MODEL", raising=False)
+    monkeypatch.setattr(R, "launch", lambda root, name, names, model, brief, computed=None: {"name": name, "pid": 0, "started": 0, "model": model})
+    (ws.tmp / "orig.txt").write_text("The original found d = 0.50.\n", encoding="utf-8")
+    ws.prepare("--target", ws.tmp / "orig.txt")
+    out = ws.run("start", "--n", 2)[1]
+    assert "opus" not in out and "r3 (sonnet, original article)" in out
+
+
+def test_a_word_file_with_a_trap_in_it_is_refused(tmp_path):
+    import zipfile
+    p = tmp_path / "t.docx"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("word/document.xml", '<!DOCTYPE d [<!ENTITY a "aaaa">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&a;</w:t></w:r></w:p></w:body></w:document>')
+    with pytest.raises(ValueError, match="document type"):
+        R.tracked(str(p))
+
+
+@pytest.mark.parametrize("name,inp,out", [
+    ("Glob", {"pattern": "*/../../../**/*.txt"}, True), ("Glob", {"pattern": "**/../../OWNER.json"}, True), ("Glob", {"pattern": "{a,../..}/x"}, True), ("Grep", {"pattern": "x", "glob": "*/../../*"}, True),
+    ("Read", {"file_path": "a [1]/../../secret.txt"}, True), ("Read", {"file_path": "a [1]/x.txt"}, False), ("Glob", {"pattern": "**/*.txt"}, False), ("Glob", {"pattern": "a..b/*.txt"}, False),
+    ("Grep", {"pattern": "../..", "path": "."}, False)])
+def test_a_step_up_behind_a_wildcard_is_a_way_out(tmp_path, name, inp, out):
+    (tmp_path / "w").mkdir()
+    with open(tmp_path / "s.jsonl", "w", encoding="utf-8") as fh:
+        log_calls(fh, [(name, inp)])
+        fh.write(json.dumps({"type": "result", "result": "x"}) + "\n")
+    assert bool(R.stream_facts(str(tmp_path / "s.jsonl"), str(tmp_path / "w"))[2]) == out
+
+
+def test_a_setting_that_counts_tokens_is_no_key_and_claude_codes_own_settings_count(tmp_path):
+    env = {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000", "MAX_THINKING_TOKENS": "1", "AWS_SESSION_TOKEN": "x", "CLAUDE_CODE_OAUTH_TOKEN": "own", "CLAUDE_CONFIG_DIR": str(tmp_path)}
+    assert set(env) - set(R.seat_env(env)) == {"AWS_SESSION_TOKEN"}
+    (tmp_path / "settings.json").write_text('{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}', encoding="utf-8")
+    assert R.seat_env(env) == env
+    assert set(env) - set(R.no_keys(env)) == {"AWS_SESSION_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}   # the checkers call no model

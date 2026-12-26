@@ -647,7 +647,7 @@ def check_placeholder(tables, paras, F):
                     # insertion after the table's last paragraph is the same change one
                     # layer out, and it is still a tracked one.
                     last = min(tb["first_para"] + tb["n_paras"] - 1, len(paras) - 1)
-                    anchor_text = paras[last][:120]
+                    anchor_text = docxtext.cut_at_word(paras[last], 120)
                     if not anchor_text.strip():
                         continue
                     F.add(option=f"{mark!r} means {meaning} in {_label(tb)}",

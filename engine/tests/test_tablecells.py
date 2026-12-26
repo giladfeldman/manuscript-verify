@@ -303,6 +303,17 @@ def test_a_table_with_no_note_at_all_gets_one_inserted(tmp_path):
     assert all(r["block"]["content"][0]["text"].startswith("Note.") for r in F.rows)
 
 
+def test_the_quote_for_an_added_note_does_not_end_inside_a_number(tmp_path):
+    """The table's last cell is long, and its 120th character falls inside a number."""
+    long = ("word " * 23) + "N = 12345 people"
+    F, ex, _ = run(tmp_path, p("Table 1. A") + tbl([["V", "M", "Remark"], ["A", "/", "x"], ["B", "/", long]])
+                   + p("Some following prose that is not a note at all, right here."))
+    assert F.rows
+    for r in F.rows:
+        assert r["source_quote"] == r["find"] == r["block"]["after"]
+        assert T.docxtext.quote_at(ex.paras[r["para"]], r["source_quote"]) == 0, r["source_quote"]
+
+
 def test_a_blank_marker_defined_in_any_note_is_not_a_finding(tmp_path):
     F, _, _ = run(tmp_path,
                   p("Table 1. A") + tbl([["V", "M"], ["A", "/"], ["B", "/"]])

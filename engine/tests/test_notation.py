@@ -533,3 +533,96 @@ def test_the_document_default_is_the_floor_a_run_inherits(tmp_path):
     F = Findings()
     N.check_italics(str(path), F)
     assert F.rows == [], [r["text"] for r in F.rows]
+
+
+# ---------------------------------------------------------- replacements that were wrong
+def only(fn, text):
+    F = Findings()
+    fn([text], F)
+    return [(r["find"], r["replace"]) for r in F.rows]
+
+
+def test_only_the_values_own_zero_is_dropped():
+    assert only(N.check_leading_zero, "r(0.28) = 0.28") == [("r(0.28) = 0.28", "r(0.28) = .28")]
+    assert only(N.check_leading_zero, "r = -0.28") == [("r = -0.28", "r = -.28")]
+    assert only(N.check_leading_zero, "r = \u22120.28") == [("r = \u22120.28", "r = \u2212.28")]
+    assert only(N.check_leading_zero, "p \u2264 0.05") == [("p \u2264 0.05", "p \u2264 .05")]
+    assert only(N.check_leading_zero, "r = -.28 and d = -0.28") == []
+
+
+def test_no_check_rewrites_an_address():
+    for link in ("example.com/search?id=42", "https://x.org/a?p=0.05", "10.1037/abc?r=0.21",
+                 "file?p=0.05"):
+        for fn in (N.check_spacing, N.check_leading_zero, N.check_exact_p):
+            assert only(fn, f"see {link}") == [], (fn.__name__, link)
+    F = Findings()
+    N.check_terms(["We used MTurk (www.mturk.com)."], F)
+    assert F.rows == []
+
+
+def test_greek_symbols_and_new_operators_are_spaced():
+    assert only(N.check_spacing, "\u03b2=.53") == [("\u03b2=.53", "\u03b2 = .53")]
+    assert only(N.check_spacing, "\u03b7\u00b2p=.28") == [("\u03b7\u00b2p=.28", "\u03b7\u00b2p = .28")]
+    assert only(N.check_spacing, "p\u2264.05") == [("p\u2264.05", "p \u2264 .05")]
+    assert only(N.check_spacing, "t(38)=2.50") == [(")=2.50", ") = 2.50")]
+    assert only(N.check_spacing, "\u03b2 = .53; if (x==3)") == []
+
+
+def test_a_p_of_zero_is_inexact():
+    assert only(N.check_exact_p, "It held, p = .000.") == [("p = .000", "p < .001")]
+    # Two decimals do not place it below .001, and a statistic that disagrees decides.
+    assert only(N.check_exact_p, "It held, p = .00.") == [("p = .00", None)]
+    assert only(N.check_exact_p, "t(38) = 4.000, p = .000.") == [("p = .000", "p < .001")]
+    assert only(N.check_exact_p, "t(38) = 2.50, p = .000.") == [("p = .000", "p = .017")]
+
+
+def test_every_inequality_sign_is_an_inexact_p():
+    for op in ("<=", "\u2264", ">=", "\u2265"):
+        assert [f for f, _ in only(N.check_exact_p, f"It held, p {op} .05.")] == [f"p {op} .05"]
+    assert only(N.check_exact_p, "It held, p = .031, and p < .001.") == []
+
+
+def test_amazon_turk_is_reported_and_not_rewritten():
+    F = Findings()
+    N.check_terms(["We used Amazon Turk (MTurk)."], F)
+    assert [(r["find"], r["replace"]) for r in F.rows] == [("Amazon Turk", None)]
+
+
+def test_a_cited_title_keeps_its_spelling():
+    body = ["Title", "We did a pre-registration. The pre-registration is public.", "References",
+            "Nosek, B. (2018). The preregistration revolution."]
+    F = Findings()
+    N.check_terms(body, F)
+    assert F.rows == []
+    F = Findings()
+    N.check_terms(body[:2] + ["Our preregistration was late."] + body[2:], F)
+    assert [r["para"] for r in F.rows] == [2]
+
+
+def _emit(tmp_path, monkeypatch, paragraphs):
+    import yaml
+    out = tmp_path / "e.yaml"
+    monkeypatch.setattr(sys, "argv", ["notation.py", "--doc",
+                                      docx(tmp_path / "d.docx", paragraphs),
+                                      "--only", "NOT-ITALIC-01", "--emit-edits", str(out)])
+    N.main()
+    return yaml.safe_load(out.read_text(encoding="utf-8"))
+
+
+def test_a_no_break_space_does_not_move_the_italic_somewhere_else(tmp_path, monkeypatch):
+    edits = _emit(tmp_path, monkeypatch, [[("Title text", True)],
+                                          [("The effect held, p\u00a0< .001.", False)]])
+    assert len(edits) == 1
+    assert edits[0]["find"] == "p\u00a0<" and edits[0]["format"] == {"op": "italic", "span": "p"}
+
+
+def test_a_relocated_finding_carries_no_format(tmp_path, monkeypatch):
+    real = N.check_italics
+
+    def lost(path, F):
+        real(path, F)
+        for r in F.rows:
+            r["find"] = "not in the document"
+    monkeypatch.setattr(N, "check_italics", lost)
+    edits = _emit(tmp_path, monkeypatch, [[("Title text", True)], [("It held, p < .001.", False)]])
+    assert len(edits) == 1 and not edits[0].get("format"), edits

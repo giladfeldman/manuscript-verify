@@ -176,3 +176,22 @@ def test_without_a_source_root_the_citation_is_absolute_and_resolves_inside_the_
     assert provenance.unquoted([dict(r, tier=1)], str(inside)) == [], r["source_ref"]
     outside = provenance.unquoted([dict(r, tier=1)], str(tmp_path / "elsewhere"))
     assert len(outside) == 1 and "does not contain" in str(outside[0]), outside
+
+
+@pytest.mark.parametrize("body", ["df;r;p\n156;-.17;.034\n", "deg;corr;pval\n1;2;3\n",
+                                  "df,corr,p\n156,-.17,.034\n"])
+def test_a_reference_whose_columns_are_not_recognised_is_refused(tmp_path, body):
+    path = tmp_path / "ref.csv"
+    path.write_text(body, encoding="utf-8")
+    with pytest.raises(SystemExit) as e:
+        N.load_reference([str(path)])
+    assert "REFUSED" in str(e.value) and "no usable columns" in str(e.value)
+
+
+def test_reference_rows_whose_p_is_not_a_number_are_counted(tmp_path):
+    from coherence import Findings
+    path = tmp_path / "ref.csv"
+    path.write_text("df,r,p\n156,-.17,<.001\n157,-.18,.034\n", encoding="utf-8")
+    F = Findings()
+    assert list(N.load_reference([str(path)], None, F)) == [("r", "157")]
+    assert "1 reference row" in F.notes[0], F.notes

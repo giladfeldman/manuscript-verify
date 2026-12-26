@@ -1,6 +1,6 @@
 # Every finding ships as a tracked change
 
-Contents: The steps; Layers; Where a value may come from; Rules 1 to 7.
+Contents: The steps; Layers; Where a value may come from; What the program checks, and what it cannot; Rules 1 to 7.
 
 A report is a summary; the Word file is where authors work. A defect that exists only in the report costs them a search through the
 manuscript. So **the review copy is the main result of a run, not an extra.**
@@ -13,7 +13,8 @@ manuscript. So **the review copy is the main result of a run, not an extra.**
 2. `python <skill>/assets/finish/finish_copy.py SOURCE.docx COPY-AI.docx --accepted accepted.txt` (`--figures` for pictures). It
    repairs what inserted text inherits (red colour, bold, spacing, lost subscripts and italics, wide tables, empty
    headings), then checks that rejecting all changes gives back the source.
-3. Before step 1, for numbers inside inserted paragraphs and tables: `assets/finish/check_block_provenance.py --root <dir> edits.yaml`.
+3. `redline.py` checks the numbers inside inserted paragraphs and tables itself. `assets/finish/check_block_provenance.py --root <dir> edits.yaml` is a
+   preview of that check, before step 1.
 4. `open_read.py delivered`: every correction of the list has arrived.
 
 Do not copy these programs into a run folder: an old copy lacks later repairs. `templates/edits_common.py` helps to write the edit list.
@@ -39,6 +40,26 @@ correction brings in must be in the quote at the precision printed, or the edit 
 one. Example: an eta-squared with a 95% interval used to get the comment "recompute at 90%". The F and the degrees of freedom are
 printed beside it, so `engine/tools/effectsize_ci.py` computes the interval, and label and both bounds change together. Where the numbers
 beside it do not determine the interval, the comment says exactly what was missing.
+
+## What the program checks, and what it cannot
+
+- Every number that is changed or inserted, with its sign, thousands commas and exponent, also in an inserted paragraph or table.
+- A `derivation` names the new value and an input or the operation ("210 is 212 less 2"). It may name `FILE:LINE`, `FILE:LINE-LINE` or
+  `x.docx:para N-M` (300 lines at most); the program opens that place. A place that is nowhere in the file is refused.
+- A table, figure, study or hypothesis number, a citation year or an id that takes the place of another must be named in the quote or the
+  `derivation` ("Figure S1: numbering of the supplement"). Naming it is enough.
+- A turned direction word (higher/lower, more/less) or an added or dropped "not" needs support in the quote or a stated reason, in a
+  sentence that keeps at least half of its old words.
+- An edit that changes only the format needs `what` or `why`, not a data source.
+- A quote or `find` never matches a part of a longer number. `all: true` prints how many places it left alone for that reason.
+- A copy that somebody changed since it was made is not replaced, unless you pass `--overwrite`.
+- Changes carry the time of the run; the environment variable `SOURCE_DATE_EPOCH` fixes it, for a build that must come out the same twice.
+- `finish_copy.py` replaces the copy only when every step succeeded, and refuses to run a second time on the same copy.
+
+**Not checked by code, so read these yourself:** whether the quoted line is the right one and the arithmetic is right; other changed
+words, names and units, also two names that changed places; a "not" that moved to another clause; numbers written as words;
+a table number, study number or citation year that is only added; a claim turned round in a sentence that was written anew, or in an
+inserted paragraph. Equations, charts, SmartArt and comments of the authors' file are listed as NOT READ.
 
 ## Rules
 

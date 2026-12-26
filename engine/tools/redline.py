@@ -10,7 +10,11 @@ Guarantees:
     dropped. Exit code is non-zero if any edit fails to apply.
 
 Usage:
-    python engine/tools/redline.py <source.docx> <edits.yaml> <output.docx>
+    python engine/tools/redline.py <source.docx> <edits.yaml> <output.docx> [--source-root DIR] [--overwrite]
+
+An existing output is replaced only when it is still exactly what this program (or
+finish_copy.py) wrote; a copy somebody has worked in is kept unless --overwrite is given.
+Changes carry the time of the run; SOURCE_DATE_EPOCH fixes it for reproducible output.
 
 edits.yaml is a list of:
     - id: DOC-01                  # stable id, appears in the comment
@@ -22,7 +26,7 @@ edits.yaml is a list of:
       verify: "how a reader confirms it themselves"
       occurrence: 1               # which match to use (1-based), default 1
 """
-import sys, os, collections, copy, datetime, difflib, json, posixpath, re, zipfile, shutil
+import sys, os, collections, copy, difflib, hashlib, json, posixpath, re, zipfile, shutil
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, ValueError):   # a stream that cannot be reconfigured
@@ -58,8 +62,9 @@ def author_of(e):
     in the order they should be worked.
     """
     return str(e.get("layer") or e.get("stage") or AUTHOR)[:60]
-# Fixed timestamp keeps output byte-reproducible for a given input.
-STAMP = "2026-01-01T00:00:00Z"
+#: The date on every revision and comment of one run: when it was made. `main` takes it once,
+#: so a run carries one time. See `docxtext.revision_stamp` for how to fix it.
+STAMP = docxtext.revision_stamp()
 
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 # TWO DIFFERENT NAMESPACES, easily confused — getting this wrong makes Word show
@@ -168,6 +173,23 @@ class LinkPart:
         return f"rId{n}"
 
 
+class ElementText(str):
+    """One character that the file stores as an element (`w:br`, `w:tab`, `w:sym`, ...).
+
+    It is a string to everything that counts or compares, and `_mk_run` writes the author's
+    own element back, attributes and all: a page break stays a page break, and an alpha from
+    the Symbol font is not retyped as a letter.
+    """
+    def __new__(cls, char, el):
+        self = super().__new__(cls, char)
+        self.el = el
+        return self
+
+    def __getitem__(self, key):
+        got = super().__getitem__(key)
+        return self if got and got == str(self) else got
+
+
 def paragraph_atoms(p, inherited=0):
     """(atoms, reason_to_refuse). `reason` is None when the paragraph can be edited.
 
@@ -201,6 +223,11 @@ def paragraph_atoms(p, inherited=0):
                 elif g.tag == q("t"):
                     atoms.append({"k": "text", "text": g.text or "", "rPr": rPr,
                                   "field": field > 0})
+                elif g.tag in docxtext.CHAR_TAGS and g.tag not in docxtext.SEPARATORS:
+                    # A SYMBOL OR A NON-BREAKING HYPHEN IS ONE LETTER OF THE TEXT, which an
+                    # edit may span, strike or leave; `ElementText` puts the element back.
+                    atoms.append({"k": "text", "text": ElementText(docxtext.char_of(g), g),
+                                  "rPr": rPr, "field": field > 0})
                 elif g.tag in docxtext.SEPARATORS:
                     # A LINE BREAK OR TAB IS A CHARACTER `para_text` COUNTS, so it has to occupy the
                     # same one character here or `flat != para_text(p)` and every paragraph carrying
@@ -210,7 +237,7 @@ def paragraph_atoms(p, inherited=0):
                     # and may never be cut. `wrap_run` is set because a bare `w:br` is not valid
                     # directly under `w:p`; it is emitted back inside a run.
                     atoms.append({"k": "frozen", "el": g, "rPr": rPr, "wrap_run": True,
-                                  "text": docxtext.SEPARATORS[g.tag]})
+                                  "text": ElementText(docxtext.char_of(g), g)})
                 else:
                     atoms.append({"k": "opaque", "el": g, "rPr": rPr})
         elif any(tag == q(h) for h in TEXT_HOLDERS):
@@ -224,9 +251,10 @@ def paragraph_atoms(p, inherited=0):
             atoms.append({"k": "frozen", "el": child, "field": field > 0,
                           "text": "".join(
                               t.text or "" if t.tag == q("t")
-                              else docxtext.SEPARATORS[t.tag]
-                              for t in child.iter(q("t"), q("br"), q("cr"), q("tab"))
-                              if not any(a.tag == q("del")
+                              else docxtext.char_of(t)
+                              for t in child.iter(q("t"), *docxtext.CHAR_TAGS)
+                              if (t.tag == q("t") or t.getparent().tag == q("r"))
+                              and not any(a.tag == q("del")
                                          for a in t.iterancestors()))})
         else:
             atoms.append({"k": "other", "el": child})
@@ -296,7 +324,7 @@ PPR_ORDER = ("pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr",
              "divId", "cnfStyle", "rPr", "sectPr", "pPrChange")
 
 
-def restyle_paragraph(pPr, style_id, rev_id, author, stamp=STAMP):
+def restyle_paragraph(pPr, style_id, rev_id, author, stamp=None):
     """Set the paragraph's style to `style_id` as a TRACKED revision. Returns 1, or 0 when
     it already has that style (a revision that changes nothing is not written).
 
@@ -323,7 +351,7 @@ def restyle_paragraph(pPr, style_id, rev_id, author, stamp=STAMP):
         pPr.insert(0, cur)
     cur.set(q("val"), style_id)
     change = _el(q("pPrChange"), {q("id"): str(rev_id), q("author"): author,
-                                  q("date"): stamp})
+                                  q("date"): stamp or STAMP})
     change.append(old)
     pPr.append(change)
     return 1
@@ -359,7 +387,7 @@ def _enum_value(el, absent):
     return (el.get(q("val")) or absent).strip().lower()
 
 
-def restyled(rPr, op, rev_id, author, stamp=STAMP):
+def restyled(rPr, op, rev_id, author, stamp=None):
     """A run's NEW `w:rPr` for `op`, carrying a `w:rPrChange` with its previous one.
 
     `None` when the run already has the property: a tracked change that changes nothing is
@@ -403,7 +431,7 @@ def restyled(rPr, op, rev_id, author, stamp=STAMP):
         el.set(q("val"), "0")
     _rpr_insert(new, el)
     change = _el(q("rPrChange"), {q("id"): str(rev_id), q("author"): author,
-                                  q("date"): stamp})
+                                  q("date"): stamp or STAMP})
     change.append(prev)
     new.append(change)                         # ALWAYS LAST — see RPR_ORDER
     return new
@@ -452,6 +480,10 @@ def _mk_run(text, rPr, deleted=False):
     r = etree.Element(q("r"))
     if rPr is not None:
         r.append(copy.deepcopy(rPr))
+    if isinstance(text, ElementText):
+        r.append(copy.deepcopy(text.el))
+        r[-1].tail = None
+        return r
     if not deleted and any(c in text for c in _UNSEP):
         buf = ""
         for ch in text:
@@ -958,10 +990,7 @@ def apply_edits_to_paragraph(p, edits, counter, failures=None, layered=None,
             continue
         if e.get("all"):
             start = 0
-            while True:
-                i = full.find(e["find"], start)
-                if i < 0:
-                    break
+            for i in docxtext.whole_matches(full, e["find"]):
                 # EVERY OCCURRENCE GETS ITS OWN COMMENT, otherwise a comment-only `all: true` edit
                 # emits nothing for the others while the run reports them applied.
                 #
@@ -1794,7 +1823,7 @@ def _el(tag, attrs):
 # A tracked deletion removes nothing from the file, so `preservation.check` is unaffected.
 
 
-def _mark_runs_deleted(container, counter, author, stamp=STAMP):
+def _mark_runs_deleted(container, counter, author, stamp=None):
     """Wrap every visible run under `container` in a `w:del`. Returns how many it made.
 
     Runs already inside a `w:del` are skipped — deleting deleted text changes nothing and
@@ -1809,7 +1838,7 @@ def _mark_runs_deleted(container, counter, author, stamp=STAMP):
         if parent is None:                                           # pragma: no cover
             continue
         d = _el(q("del"), {q("id"): str(next(counter)), q("author"): author,
-                           q("date"): stamp})
+                           q("date"): stamp or STAMP})
         parent.insert(list(parent).index(r), d)
         d.append(r)
         # `w:t` IS NOT VALID INSIDE A DELETION. Word shows nothing at all for a deleted run
@@ -2117,6 +2146,8 @@ def _unplaced(e, paras, new_cid, why):
             m = re.search(r"para\s+(\d+)", str(e.get("source_ref") or ""))
             if m and int(m.group(1)) < len(paras):
                 idx = int(m.group(1))
+    if idx is None and not spec and isinstance(e.get("find"), str) and e["find"].strip():
+        idx = next((i for i, (_n, p) in enumerate(paras) if e["find"] in para_text(p)), None)
     e["_unplaced"] = (why, idx is None)
     _comment_over(paras[idx if idx is not None else 0][1],
                   paras[idx if idx is not None else 0][1], new_cid(e))
@@ -2157,6 +2188,17 @@ def apply_block_edit(e, paras, roots, counter, new_cid, texts=None):
                 return idx
             seen += len(hits)
         return None
+
+    # A SHORT ANCHOR INSIDE A LONGER NUMBER NAMES ANOTHER PLACE: `Table 3` first matches the
+    # caption of `Table 30`, and that table would be struck. A long anchor is the cut-off
+    # beginning of its paragraph and may end inside a number.
+    for key, occ in (("anchor" if op == "delete" else "after", "occurrence"),
+                     *((("until", "until_occurrence"),) if op == "delete" else ())):
+        a = spec.get(key)
+        k = find(a, spec.get(occ, 1)) if a else None
+        if k is not None and len(a) < 60 and not docxtext.whole_matches(view[k], a):
+            return 0, 0, (f"`block.{key}` {a!r} is only part of a longer number there "
+                          f"({view[k][:60]!r}); quote more of the paragraph that is meant")
 
     if op == "delete":
         start = find(spec["anchor"], spec.get("occurrence", 1))
@@ -2789,7 +2831,7 @@ def comment_body(e, siblings=None):
     # spec itself did not resolve against your document". See `_unplaced`.
     if e.get("_unplaced"):
         _why, _guessed = e["_unplaced"]
-        lines.append("NOT APPLIED — this structural change could not be made: "
+        lines.append("NOT APPLIED — this change could not be made: "
                      + str(_why)
                      + (". THE COMMENT COULD NOT BE PLACED where the finding belongs "
                         "either, so it is anchored at the start of the document rather "
@@ -2931,7 +2973,7 @@ def validate_package(path, expected_comments):
 
     # 1. every .rels entry must be in the package-relationships namespace, with unique ids
     for rels in [n for n in names if n.endswith(".rels")]:
-        root = etree.fromstring(z.read(rels))
+        root = docxtext.read_part(z, rels)
         ids = []
         for e in root:
             if not e.tag.startswith("{" + PKG_REL + "}"):
@@ -2948,7 +2990,7 @@ def validate_package(path, expected_comments):
             problems.append(f"{rels}: duplicate relationship Id(s) {sorted(dupes)}")
 
     # 2. every declared Override part must exist
-    ct = etree.fromstring(z.read("[Content_Types].xml"))
+    ct = docxtext.read_part(z, "[Content_Types].xml")
     for o in ct:
         pn = o.get("PartName")
         if pn and pn.lstrip("/") not in names:
@@ -2958,10 +3000,10 @@ def validate_package(path, expected_comments):
     if "word/comments.xml" in names:
         if not any(o.get("PartName") == "/word/comments.xml" for o in ct):
             problems.append("word/comments.xml exists but has no [Content_Types] Override")
-        drels = etree.fromstring(z.read("word/_rels/document.xml.rels"))
+        drels = docxtext.read_part(z, "word/_rels/document.xml.rels")
         if not any(e.get("Target") == "comments.xml" for e in drels):
             problems.append("word/comments.xml exists but document.xml.rels does not reference it")
-        n = len(etree.fromstring(z.read("word/comments.xml")).findall(q("comment")))
+        n = len(docxtext.read_part(z, "word/comments.xml").findall(q("comment")))
         if n != expected_comments:
             problems.append(f"comments.xml holds {n} comments, expected {expected_comments}")
 
@@ -2969,7 +3011,7 @@ def validate_package(path, expected_comments):
     for n in names:
         if n.endswith((".xml", ".rels")):
             try:
-                etree.fromstring(z.read(n))
+                docxtext.read_part(z, n)
             except Exception as exc:
                 problems.append(f"{n}: not well-formed XML ({exc})")
     return problems
@@ -3480,10 +3522,54 @@ def para_text_of(el):
     return para_text(shell)
 
 
-def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
-    if os.path.abspath(src) == os.path.abspath(out):
-        sys.exit("REFUSED: output must differ from source (never modify the original).")
+def file_digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for piece in iter(lambda: f.read(1 << 20), b""):
+            h.update(piece)
+    return h.hexdigest()
+
+
+def output_problem(src, out, overwrite=False):
+    """Why `out` may not be written, or None.
+
+    A review copy is a file people open, accept changes in and comment on. Writing over it
+    would lose that work without a word, so an existing file is replaced only when its
+    content is still what the delivery record beside it says this tool wrote.
+    """
+    same = os.path.abspath(src) == os.path.abspath(out)
+    try:
+        same = same or os.path.samefile(src, out)            # a link to the source, too
+    except OSError:
+        pass
+    if same:
+        return "output must differ from source (never modify the original)."
+    if overwrite or not os.path.exists(out):
+        return None
+    try:
+        with open(out + ".delivery.json", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        ours = {rec.get("sha256"), rec.get("finished_sha256")} - {None}
+    except (OSError, ValueError, AttributeError):
+        ours = set()
+    if os.path.isfile(out) and file_digest(out) in ours:
+        return None
+    return (f"{out} exists and is not the file this tool last wrote there, so somebody may have "
+            f"worked in it. Nothing was changed. Choose another output name, or add --overwrite.")
+
+
+def main(src, edits_path, out, source_root=None, summary=False, bridge=None, overwrite=False):
+    global STAMP
+    STAMP = docxtext.revision_stamp()
+    bad_out = output_problem(src, out, overwrite)
+    if bad_out:
+        sys.exit(f"REFUSED: {bad_out}")
     edits = yaml.safe_load(open(edits_path, encoding="utf-8")) or []
+    if not isinstance(edits, list) or not all(isinstance(e, dict) for e in edits):
+        sys.exit(f"REFUSED: {edits_path} must be a list of edits, each with its own fields.")
+    for _e in edits:
+        if _e.get("id") is not None:
+            _e["id"] = str(_e["id"])                         # `id: 12` is a number to YAML
     # `withheld` IS THIS FUNCTION'S OWN STATE AND NEVER AN INPUT. It decides that a change
     # is NOT MADE, so a `withheld` key arriving in the yaml could silently suppress a sound
     # change. It is stripped here, the only place it can enter.
@@ -3502,7 +3588,10 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
     # THE DOCUMENT IS ONE OF THE SOURCES A CORRECTION MAY CITE, and redline is the one
     # tool that has it (a typo fix takes its value from the manuscript's own dominant
     # spelling; a proxied DOI's real address is inside the proxied URL). READ ONCE.
-    src_paras = docxtext.Doc(src).paras
+    try:
+        src_paras = docxtext.Doc(src).paras
+    except docxtext.DocxRefused as exc:
+        sys.exit(f"REFUSED: {exc}")
     refusals = (provenance.problems(edits)
                 + provenance.unquoted(edits, root, paras=src_paras))
     # ONE ROW MAY NOT COST THE DOCUMENT. A correction the provenance gate refuses becomes
@@ -3563,6 +3652,10 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
         for e in edits:
             if e.get("id") in withheld:
                 e["withheld"] = withheld[e["id"]]
+                # Withheld for not being text; the comment still has to be able to show it.
+                for k in provenance.TEXT_FIELDS:
+                    if e.get(k) is not None and not isinstance(e[k], str):
+                        e[k] = str(e[k])
         print(f"WITHHELD: {len(withheld)} correction(s) cannot show where their value came "
               f"from and ship as attributed COMMENTS instead. The other "
               f"{len(edits) - len(withheld)} edit(s) are unaffected; a correction ships "
@@ -3574,8 +3667,10 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
             for w in why:
                 print(f"   - {w}")
     n_corr = sum(1 for e in edits if e.get("replace") is not None)
-    print(f"provenance: {n_corr} correction(s), every quote confirmed verbatim in the file "
-          f"it cites (root: {root})")
+    print(f"provenance: {n_corr} correction(s); apart from the withheld ones, every quote stands "
+          f"verbatim in the file it cites (root: {root}), and every number and every reversed "
+          f"direction is in the quote or explained in the derivation. NOT checked by code: "
+          f"whether the quoted line is the right one, and any other changed word, name or unit.")
     # AN EMITTER THAT FORGOT AN `id` COSTS ITS OWN ROW, NOT THE DOCUMENT: the comprehension
     # below reads `e["id"]` unconditionally.
     #
@@ -3599,13 +3694,13 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
     dupes = sorted({e["id"] for e in edits if [x["id"] for x in edits].count(e["id"]) > 1})
     if dupes:
         sys.exit(f"REFUSED: duplicate edit id(s) in {edits_path}: {', '.join(dupes)}")
-    zin = zipfile.ZipFile(src)
+    zin = docxtext.open_docx(src)
     # EVERY STORY, NOT JUST THE BODY. A finding in a footnote, an endnote or a header
     # could previously never be delivered: this file parsed, enumerated and wrote back
     # word/document.xml alone. Order comes from docxtext, so document.xml is searched
     # first and `occurrence: N` keeps meaning exactly what it meant before.
     part_names = docxtext.part_names(zin)
-    roots = {name: etree.fromstring(zin.read(name)) for name in part_names}
+    roots = {name: docxtext.read_part(zin, name) for name in part_names}
     # EVERY STORY'S RELATIONSHIPS, keyed BOTH ways: by the `.rels` part (for the writer)
     # and by the story it belongs to (for the emitter). A hyperlink's ADDRESS is here and
     # nowhere else, so a URL repair that cannot reach this dict can only move the text —
@@ -3617,7 +3712,7 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
         d, b = posixpath.split(name)
         rn = posixpath.join(d, "_rels", b + ".rels")
         if rn in _in_zip:
-            rels_roots[rn] = etree.fromstring(zin.read(rn))
+            rels_roots[rn] = docxtext.read_part(zin, rn)
             link_parts[name] = LinkPart(rels_roots[rn])
     # THE SAME PARAGRAPH ENUMERATION EVERY EMITTER USES. Raw `.//w:p` counts the legacy
     # `mc:Fallback` copy of text boxes and separator footnotes, which docxtext drops, so
@@ -3628,7 +3723,7 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
 
     existing_comments = None
     if "word/comments.xml" in zin.namelist():
-        existing_comments = etree.fromstring(zin.read("word/comments.xml"))
+        existing_comments = docxtext.read_part(zin, "word/comments.xml")
     comment_roots = list(roots.values()) + ([existing_comments]
                                             if existing_comments is not None else [])
     # Start both id spaces above anything the document already uses.
@@ -3668,6 +3763,10 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
 
     for e in edits:
         cid = None
+        if _blank_str(e.get("find")):
+            failed.append((e["id"], "names no text to `find`, so nothing locates it"))
+            _unplaced(e, paras, new_cid, "it names no text to find in the document")
+            continue
         if e.get("all"):
             # Uniform edit: every paragraph that contains the anchor, every occurrence
             # within it, each with its own comment.
@@ -3678,7 +3777,16 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
             scope = e.get("scope", "document")
             targets = [i for i, (name, p) in enumerate(paras)
                        if (scope == "all-parts" or name == "word/document.xml")
-                       and e["find"] in para_text(p)]
+                       and docxtext.whole_matches(para_text(p), e["find"])]
+            # `Table 3` STANDS INSIDE `Table 30`, and an edit of every `Table 3` must not
+            # write `Table 20`. Said aloud, because the author asked for "all".
+            inside = sum(len(docxtext.matches(para_text(p), e["find"]))
+                         - len(docxtext.whole_matches(para_text(p), e["find"]))
+                         for name, p in paras
+                         if scope == "all-parts" or name == "word/document.xml")
+            if inside:
+                print(f"{e['id']}: {inside} place(s) left alone, where {e['find']!r} is only "
+                      f"part of a longer number")
             if not targets:
                 failed.append((e["id"], "anchor not found"))
             # ONE DICT PER TARGET PARAGRAPH, so per-occurrence facts (`_no_revision`) can be
@@ -3706,6 +3814,15 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
             failed.append((e["id"], f"anchor not found"
                                     + (f" at occurrence {want} (the document has {seen})"
                                        if want > 1 else "")))
+        elif (e.get("replace") is not None and not e.get("withheld")
+              and docxtext.cuts_number(para_text(paras[target][1]), at, at + len(e["find"]))):
+            # THE SAME TRAP FOR ONE PLACE: without this, `Table 3` -> `Table 2` whose first
+            # match is `Table 30` writes `Table 20`.
+            why = (f"the match of {e['find']!r} is only part of a longer number "
+                   f"({para_text(paras[target][1])[max(0, at - 10):at + len(e['find']) + 10]!r}). "
+                   f"Quote the whole number, or set `occurrence` to the place that is meant")
+            failed.append((e["id"], why))
+            _unplaced(e, paras, new_cid, why)
         else:
             # The offset travels on a COPY: `edits` is re-read later for the self-check
             # arithmetic, and adding a private key to the caller's dict would put it in
@@ -3720,7 +3837,7 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
     carry = field_carry(paras)
     styles = {}
     if "word/styles.xml" in zin.namelist():
-        for st in etree.fromstring(zin.read("word/styles.xml")).iter(q("style")):
+        for st in docxtext.read_part(zin, "word/styles.xml").iter(q("style")):
             styles[st.get(q("styleId"))] = st
     toc_moved = toc_moves(paras, by_para, carry, styles)
 
@@ -3927,7 +4044,7 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
             elif item.filename == "word/comments.xml":
                 continue                    # rewritten below, with its originals kept
             elif item.filename == "[Content_Types].xml":
-                r = etree.fromstring(data)
+                r = docxtext.parse_xml(data, item.filename)
                 if not any(o.get("PartName") == "/word/comments.xml" for o in r):
                     ov = etree.SubElement(r, f"{{{CT}}}Override")
                     ov.set("PartName", "/word/comments.xml")
@@ -3941,7 +4058,7 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
                 # that drops the run's revisions.
                 r = rels_roots.get(item.filename)
                 if r is None:
-                    r = etree.fromstring(data)
+                    r = docxtext.parse_xml(data, item.filename)
                 if not any(x.get("Target") == "comments.xml" for x in r):
                     # The element MUST be in the package-relationships namespace (the same
                     # one the .rels root declares). Creating it in REL_TYPE instead emits
@@ -3983,14 +4100,14 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
     src_names = set(zs.namelist())
     n_ins = n_del = 0
     for name in part_names:
-        rc = etree.fromstring(zc.read(name))
+        rc = docxtext.read_part(zc, name)
         n_ins += len(rc.findall(f".//{q('ins')}"))
         n_del += len(rc.findall(f".//{q('del')}"))
         if name in src_names:
-            rs = etree.fromstring(zs.read(name))
+            rs = docxtext.read_part(zs, name)
             n_ins -= len(rs.findall(f".//{q('ins')}"))
             n_del -= len(rs.findall(f".//{q('del')}"))
-    n_com = len(etree.fromstring(zc.read("word/comments.xml")).findall(f".//{q('comment')}"))
+    n_com = len(docxtext.read_part(zc, "word/comments.xml").findall(f".//{q('comment')}"))
     # `applied` holds ONE entry per applied INSTANCE, so an `all: true` edit contributes
     # many. Counting unique edit ids here would under-count and fire a false self-check
     # failure (36 real tracked changes reported as "!= expected 11").
@@ -4082,7 +4199,7 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
     # revision so the fix is one emitter, not a hunt.
     wide = []
     for name in part_names:
-        wide += non_minimal(etree.fromstring(zc.read(name)), choice_dels)
+        wide += non_minimal(docxtext.read_part(zc, name), choice_dels)
     if wide:
         print(f"NOT MINIMAL — {len(wide)} revision(s) strike text they do not change:")
         for struck, added, kept in wide[:8]:
@@ -4170,6 +4287,9 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None):
     try:
         with open(out + ".delivery.json", "w", encoding="utf-8") as fh:
             json.dump({"out": os.path.basename(out),
+                       # What this run wrote, so a later run can tell its own file from one
+                       # somebody has worked in. See `output_problem`.
+                       "sha256": file_digest(out),
                        # THE SELF-CHECK IS THE WHOLE OF IT, including `losses` (preservation) and
                        # `pkg_problems`, so a destroyed copy never records `ok`.
                        "self_check": "failed" if (problems or pkg_problems or losses)
@@ -4217,4 +4337,7 @@ if __name__ == "__main__":
         _i = _args.index("--bridge")
         _bridge = _args[_i + 1]
         del _args[_i:_i + 2]
-    sys.exit(main(*_args, source_root=_root, summary=_summary, bridge=_bridge))
+    _over = "--overwrite" in _args
+    if _over:
+        _args.remove("--overwrite")
+    sys.exit(main(*_args, source_root=_root, summary=_summary, bridge=_bridge, overwrite=_over))

@@ -99,3 +99,53 @@ def test_contradicting_options_change_nothing(package, tmp_path, both):
     with pytest.raises(SystemExit) as e:
         I.main(["--home", str(home), *both])
     assert e.value.code == 2 and files(home) == before
+
+
+# ------------------------------------------------------------------ audit of version 1.0.0
+def test_the_two_tools_are_named_by_their_exact_commit():
+    import re
+    assert all(re.search(r"#[0-9a-f]{40}$", x) for x in I.NODE.values())
+
+
+@pytest.mark.parametrize("npm,code,want", [(None, 0, 3), ("npm", 1, 3), ("npm", 0, 0)])
+def test_tools_that_were_asked_for_and_failed_are_not_a_success(package, tmp_path, monkeypatch, npm, code, want):
+    monkeypatch.setattr(I.shutil, "which", lambda name: npm)
+    monkeypatch.setattr(I, "run", lambda cmd: (code, "said"))
+    assert I.main(["--home", str(tmp_path / "home"), "--tools"]) == want
+
+
+def test_another_home_never_uses_this_users_settings_folder(tmp_path, monkeypatch):
+    for k in ("XDG_CONFIG_HOME", "APPDATA"):
+        monkeypatch.setenv(k, str(tmp_path / "real"))
+    assert tmp_path / "home" in I.tools_folder(tmp_path / "home").parents
+
+
+def test_a_folder_that_was_there_before_is_never_deleted(package, tmp_path):
+    old = tmp_path / "home" / ".claude" / f".{I.NAME}-staging-{os.getpid()}"
+    old.mkdir(parents=True)
+    (old / "mine.txt").write_text("mine", encoding="utf-8")
+    assert I.main(["--home", str(tmp_path / "home")]) == 0
+    assert (old / "mine.txt").read_text(encoding="utf-8") == "mine"
+
+
+def test_a_link_inside_the_package_is_refused(package, tmp_path, monkeypatch):   # making one needs rights Windows does not give everybody
+    real = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p.name == "a.txt" or real(p))
+    with pytest.raises(SystemExit, match="is a link"):
+        I.main(["--home", str(tmp_path / "home")])
+    assert not (tmp_path / "home").exists()
+
+
+def test_check_survives_a_program_it_cannot_start():
+    assert I.run([None, "-e"])[0] is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows permissions")
+def test_the_installed_folder_has_the_permissions_of_its_neighbours(package, tmp_path):
+    import subprocess
+    home = tmp_path / "home"
+    assert I.main(["--home", str(home)]) == 0
+    skills = home / ".claude" / "skills"
+    (skills / "other").mkdir()
+    who = [subprocess.run(["icacls", str(skills / n)], capture_output=True, text=True, creationflags=0x08000000).stdout.replace(str(skills / n), "") for n in (I.NAME, "other")]
+    assert who[0].split("\n\n")[0].split() == who[1].split("\n\n")[0].split()

@@ -11,10 +11,12 @@ import argparse
 import difflib
 import hashlib
 import html
+import os
 import re
 import sys
-import zipfile
-from lxml import etree
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine", "tools"))
+import docxtext   # noqa: E402
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -23,9 +25,14 @@ def q(t):
     return f"{{{W}}}{t}"
 
 
+def _document(path):
+    with docxtext.open_docx(path) as z:
+        return docxtext.read_part(z, "word/document.xml")
+
+
 def paras(path):
     """[(heading1?, text)] in document order; tracked insertions kept, deletions dropped (accept-all)."""
-    root = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+    root = _document(path)
     out = []
     for p in root.iter(q("p")):
         ppr = p.find(q("pPr"))

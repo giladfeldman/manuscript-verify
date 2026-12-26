@@ -88,7 +88,7 @@ python <skill>/assets/swap_figures.py --check BASE.docx REVIEW.docx figures.yaml
 - A moved table is REBUILT from the output files and compared cell by cell with the old one. Any difference that you did not expect stops the build.
 - A caption in Word is often "Figure 4", a line break, and the title. Write anchors with the break (`"Figure 4\nThe title"`), and change the number and
   the title in two edits.
-- A correction that writes a number names where it comes from in `derivation` ("new figure number 2"), or it is held back as a comment. Read the lines WITHHELD
+- A correction that writes a number names where it comes from in `derivation` ("Figure 3 becomes 2 because Figure 2 was deleted"), or it is held back as a comment. Read the lines WITHHELD
   and NOT APPLIED of every run.
 - `assets/finish/apa_bounded.py --check-text accepted.txt` finds leading zeros on statistics that cannot exceed 1, also negative ones and those in
   intervals.

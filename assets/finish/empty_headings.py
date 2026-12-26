@@ -2,8 +2,9 @@
 Sets them to Normal as a tracked paragraph-format change (w:pPrChange). Usage: python empty_headings.py file.docx"""
 import copy,sys,os,shutil,tempfile,zipfile
 from lxml import etree
+from ours import docxtext
 W="{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"; p=sys.argv[1]
-z=zipfile.ZipFile(p); root=etree.fromstring(z.read("word/document.xml")); z.close()
+z=docxtext.open_docx(p); root=docxtext.read_part(z,"word/document.xml"); z.close(); now=docxtext.revision_stamp()
 ids=[int(e.get(W+"id")) for e in root.iter() if e.get(W+"id") and e.get(W+"id").lstrip("-").isdigit()]; n=max(ids,default=0)+1000; k=0
 for q in root.iter(W+"p"):
     pr=q.find(W+"pPr"); st=pr.find(W+"pStyle") if pr is not None else None
@@ -16,7 +17,7 @@ for q in root.iter(W+"p"):
     for c in pr:
         if c.tag not in (W+"rPr",W+"sectPr",W+"pPrChange"): old.append(copy.deepcopy(c))
     pr.remove(st); ch=etree.SubElement(pr,W+"pPrChange"); n+=1; k+=1
-    ch.set(W+"id",str(n)); ch.set(W+"author","5-prose"); ch.set(W+"date","2026-01-01T00:00:00Z"); ch.append(old)
+    ch.set(W+"id",str(n)); ch.set(W+"author","5-prose"); ch.set(W+"date",now); ch.append(old)
 fd,tmp=tempfile.mkstemp(suffix=".docx",dir=os.path.dirname(os.path.abspath(p))); os.close(fd)
 with zipfile.ZipFile(p) as a, zipfile.ZipFile(tmp,"w",zipfile.ZIP_DEFLATED) as b:
     for it in a.infolist(): b.writestr(it,etree.tostring(root,xml_declaration=True,encoding="UTF-8",standalone=True) if it.filename=="word/document.xml" else a.read(it.filename))

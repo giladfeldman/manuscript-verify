@@ -105,8 +105,9 @@ def row(**k):
 def test_effectcheck_status_decides_what_is_a_finding(doc, libs, monkeypatch, r, n, sev):
     monkeypatch.setattr(connect, "call", lambda cmd, paras, *a: {"version": "9.9", "paras": [{"para": p["para"], "rows": [r]} for p in paras]})
     found, scope, undecided = connect.effectcheck(doc)
-    assert [f["severity"] for f in found] == [sev] * n and "read 1 results" in scope
-    assert len(undecided) == (r["status"] == "NOTE" and n == 0)
+    assert [f["severity"] for f in found] == [sev] * n
+    open_ = r["status"] in ("NOTE", "SKIP") and n == 0   # what it could not judge is neither a clean result nor lost
+    assert len(undecided) == open_ and f"recomputed {0 if open_ else 1} results" in scope
     assert all(f["para"] == 2 and f["find"] == "t(98) = 2.10, p = .200" for f in found)
 
 
@@ -144,6 +145,14 @@ def test_no_answer_for_any_doi_is_not_a_clean_list(doc, libs, monkeypatch, ret):
     monkeypatch.setattr(connect, "call", lambda cmd, *a: CITED if cmd[2] == connect.CITE_CODE else [{"n": 1, "ret": ret, "eoc": NO_EOC}])
     with pytest.raises(connect.NotRun):
         connect.referencecheck(doc)
+
+
+def test_a_concern_that_was_found_survives_when_no_retraction_source_answers(doc, libs, monkeypatch):
+    ret = {"retraction": {"verdict": "could_not_check"}, "complete": False}
+    monkeypatch.setattr(connect, "call", lambda cmd, *a: CITED if cmd[2] == connect.CITE_CODE else [{"n": 1, "ret": ret, "eoc": {"issues": [{"description": "notice"}], "complete": True}}])
+    found, scope, undecided = connect.referencecheck(doc)
+    assert [f["what"] for f in found] == ["referencecheck: expression of concern"]
+    assert "no answer about a retraction for 1" in scope and any("could not check" in u for u in undecided)
 
 
 @pytest.mark.parametrize("code,why", [("raise SystemExit(3)", "exit 3"), ("pass", "exit 0"), ("import sys; open(sys.argv[2], 'w').write('{')", "no readable"), ("import time; time.sleep(60)", "did not finish")])

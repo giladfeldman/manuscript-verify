@@ -109,7 +109,8 @@ def test_a_table_deletion_whose_anchor_is_not_in_a_table_is_refused(tmp_path):
 # ------------------------------------------------------------------------- inserting
 def test_a_new_paragraph_is_inserted_as_a_tracked_change(tmp_path):
     r, out = run(tmp_path, p("Alpha") + p("Beta"),
-                 [sourced(id="I-1", block={
+                 [sourced(id="I-1", derivation="the year 2019 is printed in the entry at doi 10.1525/x",
+                          block={
                      "op": "insert", "after": "Alpha",
                      "content": [{"type": "paragraph", "text": "LeBel, E. P. (2019)."}]})])
     assert r.returncode == 0, r.stdout
@@ -123,7 +124,8 @@ def test_a_new_paragraph_is_inserted_as_a_tracked_change(tmp_path):
 
 def test_a_new_table_is_inserted_with_every_row_marked(tmp_path):
     _, out = run(tmp_path, p("Alpha"),
-                 [sourced(id="I-1", layer="1-tables", block={
+                 [sourced(id="I-1", layer="1-tables", derivation="M = 1.2 is the mean of 1.0 and 1.4",
+                          block={
                      "op": "insert", "after": "Alpha",
                      "content": [{"type": "table",
                                   "rows": [["Var", "M"], ["A", "1.2"]]}]})])

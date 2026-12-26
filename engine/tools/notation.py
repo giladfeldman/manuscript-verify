@@ -29,10 +29,9 @@ Usage:
     python notation.py --doc M.docx [--json out.json] [--emit-edits edits.yaml]
                        [--max-findings N]
 """
-import argparse, decimal, json, os, re, sys, zipfile
+import argparse, decimal, json, os, re, sys
 from collections import Counter, defaultdict
 
-from lxml import etree
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -47,7 +46,8 @@ from coherence import Findings, normalise, normalised            # noqa: E402
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 # Symbols APA sets in italic. N and M are italic; Greek letters are NOT (alpha, eta,
-# chi, beta as a population parameter stay upright), which is exactly the kind of
+# chi, beta as a population parameter stay upright).
+#
 # `R` IS THE MULTIPLE CORRELATION AND APA ITALICISES IT. The paragraph pattern is built
 # only from this tuple, so a symbol left out is silently not a finding.
 #
@@ -86,7 +86,19 @@ def symbol_operator():
 # copy of the pattern would drift, so this is the one definition, in the module that does
 # not import this one.
 BOUNDED_BY_ONE = provenance.BOUNDED_BY_ONE
-NO_SPACE = re.compile(r"\b([a-zA-Z]{1,3}|\)|\])(\s*)([<>=]{1,2})(\s*)(-?\.?\d+(?:\.\d+)?)")
+# A SIGN IS PART OF THE VALUE AND `≤` IS AN OPERATOR, and the shared pattern reads neither:
+# `r = -0.28` was no candidate at all. Both are folded to characters it does read, one for
+# one, so every offset still indexes the paragraph.
+SIGNED_VALUE = re.compile(r"([<>=≤≥]\s*)-(?=0?\.\d)")
+
+
+def _unsigned(t):
+    return SIGNED_VALUE.sub(r"\1 ", t).replace("≤", "<").replace("≥", ">")
+
+
+# THE SYMBOL MAY BE GREEK (`β=.53`, `η2p=.28`) and the operator may be `≤`. `==` is code.
+NO_SPACE = re.compile(r"(?:(?<![A-Za-z0-9_Α-Ωα-ω])([a-zA-Z]{1,3}|[Α-Ωα-ω](?:2\s?p?|p\s?2?)?|R2)"
+                      r"|([)\]]))(\s*)(<=|>=|[<>≤≥]|=(?!=))(\s*)(-?\.?\d+(?:\.\d+)?)")
 
 
 def runs_with_text(path):
@@ -110,11 +122,11 @@ def runs_with_text(path):
     run is meaningless to `occurrence`, and without it two upright symbols in one
     paragraph are one address.
     """
-    z = zipfile.ZipFile(path)
+    z = docxtext.open_docx(path)
     styles = _italic_styles(z)
     out, base = [], 0
     for part in docxtext.part_names(z):
-        root = etree.fromstring(z.read(part))
+        root = docxtext.read_part(z, part)
         elements = docxtext.paragraph_elements(root)
         for k, p in enumerate(elements):
             pstyle = p.find(f"{W}pPr/{W}pStyle")
@@ -136,7 +148,7 @@ def _italic_styles(z):
     """
     if "word/styles.xml" not in z.namelist():
         return {}
-    root = etree.fromstring(z.read("word/styles.xml"))
+    root = docxtext.read_part(z, "word/styles.xml")
     # `w:docDefaults` IS THE FLOOR EVERY RUN INHERITS. A document whose default run
     # properties set italic, with no run-level `w:i` anywhere, would otherwise be read as
     # upright. It is stored under the reserved key `""`, which no `w:styleId` can be, and
@@ -212,7 +224,7 @@ def check_italics(path, F):
     `M` would silence whole symbols. The convention is a property of the document, not of
     each letter.
     """
-    by_para = defaultdict(list)
+    by_para, typed = defaultdict(list), {}
     for part, pi, text, italic, at in runs_with_text(path):
         by_para[(part, pi)].append((text, italic))
     # THE OPERATOR IS NOT ENOUGH ON ITS OWN: A STATISTIC HAS A NUMBER ON THE RIGHT.
@@ -236,6 +248,7 @@ def check_italics(path, F):
             text += t
             flags += [bool(it)] * len(t)
         rebuilt[key] = (normalise(text), flags)
+        typed[key] = text
 
     # THE EVIDENCE GATE, AT DOCUMENT SCOPE, IN TWO TIERS.
     #
@@ -288,7 +301,11 @@ def check_italics(path, F):
             sym = m.group(1)
             if all(flags[m.start(1):m.end(1)]):
                 continue                     # already italic: counted, not flagged
-            F.add("NOT-ITALIC-01", "should", pi, text[m.start():m.end()],
+            # THE ANCHOR IS WHAT THE AUTHOR TYPED. Cut from the normalised text, `p <` with
+            # a no-break space is not in the document, so the finding was moved to the
+            # start of the paragraph and italicised whatever stood there.
+            raw = typed[(part, pi)][m.start():m.end()]
+            F.add("NOT-ITALIC-01", "should", pi, raw,
                   f"the statistical symbol {sym!r} is set upright, not italic",
                   ("APA 7 sets symbols standing for variables and statistics in "
                    "italic (t, F, r, p, M, SD, N, d). Greek letters stay upright, "
@@ -310,13 +327,16 @@ def check_italics(path, F):
                   # confirms the anchor is at the paragraph named.
                   source="document",
                   source_ref=f"{F.document}:para {pi}",
-                  source_quote=text[m.start():m.end()],
+                  source_quote=raw,
                   at=m.start())
 
 
 def check_leading_zero(paras, F):
     for i, t in enumerate(normalised(paras)):
-        for m in BOUNDED_BY_ONE.finditer(t):
+        links = _link_spans(t)
+        for m in BOUNDED_BY_ONE.finditer(_unsigned(t)):
+            if _inside(links, m.start()):
+                continue
             F.ran("NOT-ZERO-01", para=i)
             stat, op, val = m.group(1), m.group(2), m.group(3)
             if not val.startswith("0"):
@@ -325,8 +345,10 @@ def check_leading_zero(paras, F):
                   f"a leading zero on {stat}, which cannot exceed 1",
                   ("APA 7 §6.36: no leading zero before a decimal for a statistic that "
                    "cannot be greater than 1 in absolute value."),
-                  f"printed {m.group(0)!r}", "Drop the leading zero.",
-                  replace=paras[i][m.start():m.end()].replace(val, val[1:]),
+                  f"printed {paras[i][m.start():m.end()]!r}", "Drop the leading zero.",
+                  # ONE CHARACTER GOES, at the value's own offset. A replace by value
+                  # also rewrote the degrees of freedom of `r(0.28) = 0.28`.
+                  replace=paras[i][m.start():m.start(3)] + paras[i][m.start(3) + 1:m.end()],
                   at=m.start(),
                   # THE SOURCE OF `.28` IS `0.28`. A notation fix takes its value from
                   # nowhere else: the correction is the anchor's own characters under a
@@ -344,16 +366,16 @@ def check_leading_zero(paras, F):
 # MATCHES THE CORRECT FORM AS WELL AS THE DEFECTIVE ONE, so the candidate column counts
 # OPPORTUNITIES rather than hits: counting only hits would make "0 findings" print as
 # "extracted nothing", and a clean document would look like an unchecked one.
-P_INEQUALITY = re.compile(r"(?<![A-Za-z])p\s*([<>=])\s*(0?\.\d+)")
+P_INEQUALITY = re.compile(r"(?<![^\W\d_])(?<!\w)p\s*(<=|>=|[<>=≤≥])\s*(0?\.\d+|0(?![.,\d]))")
 
 # APA 7 §7.14 PERMITS THE ASTERISK PROBABILITY NOTE, and only there. `*p < .05. **p < .01.`
 # under a table is correct APA and flagging it would be the "fixing a number by writing a
 # style error" defect in reverse — a false accusation on a correctly formatted table. The
 # marker is what distinguishes the note from prose: a probability note always carries one.
-PROB_NOTE = re.compile(r"[*†‡§¶]+\s*p\s*[<>]")
+PROB_NOTE = re.compile(r"[*†‡§¶]+\s*p\s*(?:<=|>=|[<>≤≥])")
 
 
-def load_reference(paths, source_root=None):
+def load_reference(paths, source_root=None, F=None):
     """The analysis output, as rows this check can match a printed statistic against.
 
     Where the statistic printed beside a p is rounded too coarsely for the consistent p
@@ -367,7 +389,7 @@ def load_reference(paths, source_root=None):
     """
     import csv
     out = {}
-    dropped = []
+    dropped, unread = [], []
     for path in paths or []:
         if not os.path.isfile(path):
             sys.exit(f"REFUSED: --reference {path} does not exist. A reference file that "
@@ -428,6 +450,18 @@ def load_reference(paths, source_root=None):
                          f"number under a fabricated citation. Which column is the "
                          f"statistic is not determined by the file, so no value may be "
                          f"written from it. Give the columns distinct names.")
+            # A FILE WHOSE COLUMNS ARE NOT RECOGNISED ANSWERS NOTHING, AND SAYING NOTHING
+            # LOOKS LIKE "no matching analysis". A semicolon-separated export is the
+            # common case: its whole header is one column named `df;r;p`.
+            if not ("p" in _seen and ({"df", "r"} <= _seen or {"df", "t"} <= _seen
+                                      or {"df1", "df2", "f"} <= _seen)):
+                semi = any(";" in (k or "") or "\t" in (k or "") for k in rdr.fieldnames or [])
+                sys.exit(f"REFUSED: {shown} has no usable columns. A reference file needs "
+                         f"`p` together with `df`+`r`, `df`+`t` or `df1`+`df2`+`F`; this "
+                         f"one has: {', '.join(repr(k) for k in rdr.fieldnames or [])}."
+                         + (" It looks separated by semicolons or tabs: export it as "
+                            "comma-separated, with a point as the decimal mark."
+                            if semi else ""))
             prev = rdr.reader.line_num if rdr.fieldnames is not None else 0
             # WHICH COLUMN THE `p` IS, by the same normalisation `low` uses below. Not
             # assumed to be the last one: a reference file whose `p` is the FIRST column
@@ -451,6 +485,7 @@ def load_reference(paths, source_root=None):
                 try:
                     pv = float(p)
                 except ValueError:
+                    unread.append((os.path.basename(shown), start, p))
                     continue
                 # A PROBABILITY IS IN [0, 1]. Otherwise `NaN` ships as `p = nan`, `1.2` as
                 # `p = 1.200` and a NEGATIVE p as `p < .001`, which looks plausible. A row
@@ -500,6 +535,11 @@ def load_reference(paths, source_root=None):
                  f"'Report the exact p from your analysis output' for every "
                  f"statistic those rows answer, with nothing saying why. Fix the "
                  f"file, or drop --reference for it.")
+    if unread and F is not None:
+        F.note(f"NOT-PEXACT-01 did not use {len(unread)} reference row(s) whose `p` is not "
+               f"a plain number: "
+               + "; ".join(f"{f} line {n} ({v[:20]!r})" for f, n, v in unread[:6])
+               + ("; ..." if len(unread) > 6 else ""))
     return out
 
 
@@ -565,7 +605,7 @@ def _df(s):
     (`38.4`) keeps its fraction. A non-numeric cell falls back to its own text rather
     than collapsing every unparseable df onto one key.
     """
-    t = _num(s)
+    t = _num(s).replace(",", "")
     try:
         f = float(t)
     except (TypeError, ValueError):
@@ -588,20 +628,23 @@ def _p_from_reference(kind, s, ref):
     trace. Two rows that genuinely disagree are two analyses, and which one the sentence
     reports is not determined by the value — so nothing is written and the reason says so.
     """
-    if not ref:
+    # `F(1, 38) < 1` states a bound, so it identifies no single analysis.
+    if not ref or s["sop"] != "=":
         return None, None
     # `_df` ON BOTH SIDES. The document prints `r(156)` and a reference written by R or
     # pandas records `156.0`; keying on the raw strings made those different analyses and
     # the correction was lost. It is applied HERE as well as in `load_reference` because a
     # key canonicalised on one side only is the same bug with more code.
     if kind == "r":
-        key, printed = ("r", _df(s.group(1))), s.group(2)
+        key = ("r", _df(s["df1"]))
     elif kind == "F":
-        key, printed = ("F", _df(s.group(1)), _df(s.group(2))), s.group(3)
+        key = ("F", _df(s["df1"]), _df(s["df2"]))
     elif kind == "t":
-        key, printed = ("t", _df(s.group(1))), s.group(2)
+        key = ("t", _df(s["df1"]))
     else:
         return None, None
+    # Without its thousands commas: the reference file writes plain numbers.
+    printed = s["stat"].replace(",", "")
     rows = ref.get(key) or []
     if not rows:
         return None, None
@@ -655,6 +698,10 @@ def _rounds_to(v, want, d):
     return got is not None and want is not None and got == want
 
 
+NO_STATISTIC = ("no test statistic and degrees of freedom are printed with this p, "
+                "so the exact value cannot be recomputed from the document")
+
+
 def _exact_p(t, m, ref=None):
     """The exact p this inequality should carry, or (None, why not).
 
@@ -676,8 +723,7 @@ def _exact_p(t, m, ref=None):
                 continue
             best = (kind, s, rng)
     if best is None:
-        return None, ("no test statistic and degrees of freedom are printed with this p, "
-                      "so the exact value cannot be recomputed from the document"), None
+        return None, NO_STATISTIC, None
     kind, s, (p_lo, p_hi) = best
     if p_hi < 0.001:
         return "p < .001", None, None
@@ -734,10 +780,16 @@ def check_exact_p(paras, F, method_at=0, ref=None):
     for i, t in enumerate(normalised(paras)):
         if PROB_NOTE.search(t):
             continue                      # a table's probability note: correct APA 7
+        links = _link_spans(t)
         for m in P_INEQUALITY.finditer(t):
+            if _inside(links, m.start()):
+                continue
             F.ran("NOT-PEXACT-01", para=i)
             op, printed = m.group(1), m.group(2)
-            if op == "=":
+            # `p = .000` IS WHAT SOFTWARE PRINTS FOR A SMALL p, not an exact value: no
+            # probability of an observed result is zero.
+            zero = not printed.strip("0.")
+            if op == "=" and not zero:
                 continue                  # already exact: counted, not flagged
             if op == "<" and printed.lstrip("0") == ".001":
                 continue                  # the one inequality APA 7 allows
@@ -745,6 +797,14 @@ def check_exact_p(paras, F, method_at=0, ref=None):
                 continue
             anchor = paras[i][m.start():m.end()]
             fixed, why_not, hit = _exact_p(t, m, ref)
+            # A ZERO TO THREE DECIMALS OR MORE IS BELOW .0005, whatever the test was. With a
+            # statistic beside it the statistic decides, because the two can disagree.
+            from_zero = (zero and op == "=" and not fixed and numfmt.dec(printed) >= 3
+                         and why_not == NO_STATISTIC
+                         # `z = 1.20, p = .000` contradicts itself: nothing to rewrite
+                         and not coherence.STAT_SHAPED.search(coherence._sentence_around(t, m.start())))
+            if from_zero:
+                fixed = "p < .001"
             if fixed == anchor:
                 continue
             # WHERE THE VALUE ACTUALLY CAME FROM. A value read out of a reference CSV must
@@ -773,7 +833,10 @@ def check_exact_p(paras, F, method_at=0, ref=None):
                 prov = {"source": "document",
                         "source_ref": f"{F.document}:para {i}",
                         "source_quote": anchor}
-                verify = ("Accept the change: the value is recomputed from the test "
+                verify = (f"Accept the change: {anchor!r} is a rounded value, and any p "
+                          f"that rounds to it is below .001."
+                          if from_zero else
+                          "Accept the change: the value is recomputed from the test "
                           "statistic and degrees of freedom printed in this same "
                           "sentence."
                           if fixed else
@@ -781,9 +844,13 @@ def check_exact_p(paras, F, method_at=0, ref=None):
                           f"proposed because {why_not} — writing one would be this tool "
                           f"inventing a number, which it may not do.")
                 evidence = (f"printed {anchor!r}"
-                            + (f"; the statistic printed with it gives {fixed}" if fixed
+                            + ("; a p printed as zero to three decimals is below .0005"
+                               if from_zero else
+                               f"; the statistic printed with it gives {fixed}" if fixed
                                else f"; {why_not}"))
-                derivation = (f"{fixed} is recomputed from the test statistic and degrees "
+                derivation = (f"{fixed} holds for every p that rounds to the printed value"
+                              if from_zero else
+                              f"{fixed} is recomputed from the test statistic and degrees "
                               f"of freedom printed in this same sentence, by the same "
                               f"interval method `COH-PVAL-01` uses; both ends of the "
                               f"consistent interval round to it at three decimals"
@@ -802,28 +869,44 @@ def check_exact_p(paras, F, method_at=0, ref=None):
 
 # Spans where an unspaced operator is CORRECT and respacing it is corruption. A URL is
 # not prose, and neither is a line of R.
-URLISH = re.compile(r"(?:https?://|www\.|doi\.org/|osf\.io/)\S+", re.I)
+#
+# AN ADDRESS NEEDS NO SCHEME: `example.com/search?id=42` is a link too. A bare host is
+# recognised by the slash or query after its top-level name, so `t.test(x = 3)` is not one.
+URLISH = re.compile(r"(?:https?://|www\.|doi\.org/|osf\.io/)\S+"
+                    r"|\b(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)"
+                    r"|\b10\.\d{4,}/\S+|\S*[?&][\w.-]+=\S*"
+                    r"|\b(?:[\w-]+\.)+(?:com|org|net|edu|io|gov)\b", re.I)
+
+
+def _link_spans(t):
+    """Where the addresses are. No check in this file may rewrite a character inside one."""
+    return [m.span() for m in URLISH.finditer(t)]
+
+
+def _inside(spans, at):
+    return any(lo <= at < hi for lo, hi in spans)
 
 
 def check_spacing(paras, F):
     for i, t in enumerate(normalised(paras)):
-        urls = [m.span() for m in URLISH.finditer(t)]
+        links = _link_spans(t)
         for m in NO_SPACE.finditer(t):
-            if m.group(1).lower() in ("no", "if", "as"):
+            word = 1 if m.group(1) else 2
+            if m.group(word).lower() in ("no", "if", "as"):
                 continue
             # INSIDE A URL, `?id=42` IS THE ADDRESS. Respacing it to `?id = 42` breaks the
             # link, and this check emits a `replace`.
-            if any(s <= m.start() < e for s, e in urls):
+            if _inside(links, m.start()):
                 continue
             # `n<-100` IS R'S ASSIGNMENT OPERATOR, and `n < -100` is a comparison against
             # a negative number: a different statement, proposed as a tracked change. A
             # genuine "d < -0.42" carries its spaces and is skipped below as already
             # spaced; an unspaced `<` immediately followed by a negative number is
             # assignment far more often than it is prose.
-            if not m.group(2) and m.group(3) == "<" and m.group(5).startswith("-"):
+            if not m.group(3) and m.group(4) == "<" and m.group(6).startswith("-"):
                 continue
             F.ran("NOT-SPACE-01", para=i)
-            if m.group(2) and m.group(4):
+            if m.group(3) and m.group(5):
                 continue                   # already spaced: counted, not flagged
             raw = paras[i][m.start():m.end()]
             # THE REPLACEMENT IS BUILT FROM THE RAW TEXT, NOT THE NORMALISED CAPTURE.
@@ -839,7 +922,7 @@ def check_spacing(paras, F):
                   "APA 7 spaces mathematical operators as it spaces words.",
                   f"printed {m.group(0)!r}",
                   "Space both sides of the operator.",
-                  replace=f"{raw_group(1)} {raw_group(3)} {raw_group(5)}", at=m.start(),
+                  replace=f"{raw_group(word)} {raw_group(4)} {raw_group(6)}", at=m.start(),
                   source="document", source_ref=f"{F.document}:para {i}",
                   source_quote=raw, layer="1-notation")
 
@@ -848,17 +931,19 @@ def check_spacing(paras, F):
 # that guesses at synonyms manufactures findings about the author's vocabulary.
 #
 # THE THIRD FIELD SAYS WHO DECIDES. `style` means either spelling is correct English and
-# THE THIRD FIELD SAYS WHO DECIDES. `style` means either spelling is correct English and
 # the MANUSCRIPT'S OWN MAJORITY wins; `correctness` means one of them is simply wrong (a
 # misspelled proper noun) and the canonical form wins whatever the count. Without the
 # distinction a manuscript writing one form forty times and the other twice could get
-# forty tracked changes rewriting the forty to match the two.
+# forty tracked changes rewriting the forty to match the two. `comment` means the variant is
+# an incomplete name that the canonical form cannot simply replace: `Amazon Turk (MTurk)`
+# would become `MTurk (MTurk)`. It is reported and nothing is written.
 TERMS = [
     # CASE IS THE DISTINCTION for several of these, so matching is CASE-SENSITIVE.
     # Under re.I the variant for "MTurk" matched the CORRECT spelling, so the check
     # flagged every properly spelled occurrence in the manuscript -- a linter
     # complaining about the very form it is asking for. Caught by its own unit test.
-    (r"\bMTurk\b", r"\bM[Tt]uck\b|\bMturk\b|\bmturk\b|\bAmazon Turk\b", "correctness"),
+    (r"\bMTurk\b", r"\bM[Tt]uck\b|\bMturk\b|\bmturk\b", "correctness"),
+    (r"\bMTurk\b", r"\bAmazon Turk\b", "comment"),
     (r"\bfirst-person\b", r"\b1-?st[ -]person\b", "correctness"),
     (r"\bthird-person\b", r"\b3-?rd[ -]person\b", "correctness"),
     (r"\bpre-registration\b", r"\bpreregistration\b", "style"),
@@ -879,7 +964,13 @@ def literal_of(pattern):
 
 def check_terms(paras, F):
     """The same thing called two names. Only reported when BOTH forms occur."""
+    # A CITED TITLE AND AN ADDRESS KEEP THEIR OWN SPELLING. Both are blanked, one character
+    # for one, so they neither vote on the majority form nor get rewritten to it.
+    import sections
     npars = normalised(paras)
+    lo, hi = sections.sections(npars).get("references", (0, 0))
+    npars = ["" if lo <= i < hi else URLISH.sub(lambda m: " " * len(m.group(0)), t)
+             for i, t in enumerate(npars)]
     text = "\n".join(npars)
     for canon, variant, kind in TERMS:
         a = re.findall(canon, text)
@@ -897,10 +988,10 @@ def check_terms(paras, F):
             n_keep, n_drop = len(b), len(a)
         else:
             drop, keep_pat, target = variant, canon, (
-                "the canonical spelling" if kind == "correctness"
+                "the canonical spelling" if kind in ("correctness", "comment")
                 else "the majority form in this manuscript")
             n_keep, n_drop = len(a), len(b)
-        replacement = literal_of(keep_pat)
+        replacement = None if kind == "comment" else literal_of(keep_pat)
         # EVERY INSTANCE, EVERYWHERE. This was `re.search` (one match per paragraph)
         # followed by a `break` (one PARAGRAPH per term pair), so a manuscript writing
         # "perspective taking" in forty places produced exactly ONE finding and the
@@ -918,7 +1009,9 @@ def check_terms(paras, F):
                 km = re.search(keep_pat, keep_at[1]) if keep_at[1] else None
                 F.add("NOT-TERM-01", "should", i, paras[i][m.start():m.end()],
                       "the same entity is named two ways in this manuscript"
-                      + ("" if replacement
+                      + ("" if replacement else
+                         "; the full name is Amazon Mechanical Turk, so no replacement is "
+                         "proposed" if kind == "comment"
                          else "; the form to keep is written several ways, so no "
                               "replacement is proposed"),
                       ("One spelling per entity. Two spellings make the text unsearchable "
@@ -981,7 +1074,7 @@ def main():
         "NOT-ITALIC-01": lambda: check_italics(a.doc, F),
         "NOT-ZERO-01": lambda: check_leading_zero(paras, F),
         "NOT-PEXACT-01": lambda: check_exact_p(
-            paras, F, method_at, load_reference(a.reference, a.source_root)),
+            paras, F, method_at, load_reference(a.reference, a.source_root, F)),
         "NOT-SPACE-01": lambda: check_spacing(paras, F),
         "NOT-TERM-01": lambda: check_terms(paras, F),
     }
@@ -1015,6 +1108,10 @@ def main():
         print(f"\nLIMITS OF THIS RUN ({len(F.notes)}):")
         for n in F.notes:
             print(f"  ! {n}")
+    if F.remarks:
+        print(f"\nNOTES ({len(F.remarks)}):")
+        for n in F.remarks:
+            print(f"  - {n}")
 
     # A NOTATION REPORT IS THE ONE MOST LIKELY TO BE AN UNDIFFERENTIATED DUMP, because
     # its findings are numerous and individually trivial. Group them: the author fixes a
@@ -1036,7 +1133,12 @@ def main():
         edits, unanchored = [], []
         place = docxtext.Anchors(paras)
         for n, r in enumerate(F.rows, 1):
+            wanted = r["find"]
             anchor, why_not = place.fields(r)
+            if r["find"] != wanted:
+                # MOVED TO ANOTHER SPAN, SO IT IS A COMMENT ONLY: a format operation left on
+                # the row would restyle text this check never looked at.
+                r["format"] = None
             if anchor is None:
                 unanchored.append((r["check"], r["para"],
                                    f'{(r["find"] or "")[:50]} — {why_not}'))
@@ -1076,7 +1178,7 @@ def main():
         json.dump({"document": a.doc, "checks": list(ALL_CHECKS),
                    "candidates": dict(F.checked),
                    "examined_paras": F.examined.payload(),
-                   "limits": F.notes, "findings": F.rows},
+                   "limits": F.notes, "notes": F.remarks, "findings": F.rows},
                   open(a.json, "w", encoding="utf-8"), indent=1)
         print(f"\n-> {a.json}")
 
