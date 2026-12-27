@@ -335,9 +335,16 @@ def prepare(a):
     save_state(a.out, {"root": root, "made": made, "reads": []})   # written first, so clean can always find the folder
     try:
         fill(a, root, pkg)
+        import stage_gate
+        s = {"main": 0, "supp": 1}
+        stage_gate.begin(a.out, a.depth, [f["path"] for f in sorted((f for f in state(a.out)["files"] if f["role"] in s), key=lambda f: s[f["role"]])])
+        save_state(a.out, {**state(a.out), "depth": a.depth})   # so a list that is gone later is not taken for an older run
+        print(f"a {a.depth} run: `stage_gate.py list --out ...` shows its stages; `delivered` asks for each of them")
     except BaseException:   # a refused prepare leaves nothing behind: fix the file and run it again
         shutil.rmtree(root, ignore_errors=True)
         os.remove(os.path.join(a.out, "state.json"))
+        if os.path.isfile(os.path.join(a.out, "stages.yaml")):
+            os.remove(os.path.join(a.out, "stages.yaml"))
         raise
 
 
@@ -464,10 +471,17 @@ VERDICT_LINE = re.compile(r"(?im)^[\s#*_`|-]*(?:(?:the|our|final|overall)\s+)*ve
 ALLOWED = {"FAIL": {"FAIL", "INCONCLUSIVE"}, "PARTIAL": {"FAIL", "PARTIAL", "INCONCLUSIVE"}, "INCONCLUSIVE": {"INCONCLUSIVE"}}
 
 
+def reads_of_depth(out):
+    import stage_gate
+    return stage_gate.READS[stage_gate.load(out)["depth"]] if os.path.isfile(stage_gate.record(out)) else 3
+
+
 def start(a):
-    if a.n < 1:
+    if a.n is not None and a.n < 1:
         raise Refused("--n is the number of reads to start: 1 or more")
     s = state(a.out)
+    if a.n is None:
+        a.n = 1 if a.add else reads_of_depth(a.out)
     if s["reads"] and not a.add:
         raise Refused("reads were already started here; --add launches more")
     first, names_ = len(s["reads"]) + 1, [m.strip() for m in a.model.split(",")] if a.model else models()
@@ -1733,12 +1747,20 @@ def delivered(a):
             errs.append(f"{f}: written before the final list last changed; bring it up to date")
     issues = open(a.issues, encoding="utf-8").read()
     block, limit = ((load(listed).get("coverage") or {}).get(k) for k in ("block", "verdict_limit"))
+    import stage_gate
+    try:
+        wrong, unfinished = stage_gate.verify(a.out, [re.sub(r"\.delivery\.json$", "", p) for p in a.delivery], issues)
+    except (stage_gate.Refused, yaml.YAMLError) as e:
+        raise Refused(str(e)) from None
+    errs += wrong
+    by_stages = unfinished and not limit   # what is not done cannot be passed
+    limit = limit or ("PARTIAL" if unfinished else None)
     given = set()
     for f in dict.fromkeys([a.issues, os.path.join(os.path.dirname(os.path.abspath(a.issues)), "VERDICT.md")]):
         said = stated(open(f, encoding="utf-8").read()) if os.path.isfile(f) else set()
         given |= said
         if said - ALLOWED.get(limit, said):
-            errs.append(f"{os.path.basename(f)}: says verdict={'/'.join(sorted(said))}, but this run allows at most {limit} (see COVERAGE.md)" if limit != "FAIL" else
+            errs.append(f"{os.path.basename(f)}: says verdict={'/'.join(sorted(said))}, but this run allows at most {limit} (see {'STAGES.md' if by_stages else 'COVERAGE.md'})" if limit != "FAIL" else
                         f"{os.path.basename(f)}: says verdict={'/'.join(sorted(said))}, but a must-fix error is in the final list, so the verdict is FAIL")
         elif len(said) > 1:
             errs.append(f"{os.path.basename(f)}: gives more than one verdict: {', '.join(sorted(said))}")
@@ -1832,7 +1854,8 @@ def main(argv=None):
         P[n].add_argument("--out", required=True)
     for role, _, label in ROLES:
         P["prepare"].add_argument("--" + role, nargs="+", help=label)
-    P["start"].add_argument("--n", type=int, default=3)
+    P["start"].add_argument("--n", type=int, help="default: what the depth asks for (quick 2, standard 3, deep and prepare 4); with --add 1")
+    P["prepare"].add_argument("--depth", choices=("quick", "standard", "deep", "prepare"), default="standard", help="which stages this run has to do")
     P["start"].add_argument("--add", action="store_true")
     P["start"].add_argument("--original", action="store_true", help="with --add: one more read against the original article")
     P["prepare"].add_argument("--no-target", help="why no original article is given: the paper has none, or where it was looked for")

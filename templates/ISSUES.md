@@ -6,6 +6,8 @@
 
 > Also compared by hand, beyond the counts below: <focal results, number and label, against which output rows; references; reply letter>.
 
+<STAGES.md, copied in unchanged: the stages of this depth, and which were not done and why.>
+
 <COVERAGE.md, copied in unchanged. It is the only place that says what was checked; add no broader claim anywhere else.>
 
 ## Tier 1 — MUST FIX (verified errors / inconsistencies)

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0
+
+**No stage of a run is left out unseen**
+- Each depth has a list of stages (`checks/stages.yaml`), and `bin/stage_gate.py` keeps the record of a run. A stage counts as done when it is entered with its evidence, after its rules were read to the end.
+- A stage about the finished text goes stale when the text or a picture of a copy changes later.
+- Redrawn figures count when the Word file shows them as tracked changes, not when the picture files exist.
+- The report names every stage that was not done, with the reason. The last check refuses a report that does not, and accepts nothing better than PARTIAL.
+- Fewer blind reads than the depth asks for count as a stage that was not done.
+- `prepare` has the option `--depth`, and the setting `stages` adds stages of your own.
+
+It proves that somebody claimed each stage with files that exist. It cannot judge whether the work was good.
+
 ## 1.1.0
 
 Repairs after an outside audit of 1.0.0. The repairs come with tests that fail on 1.0.0; two that show only on another system or at the start of a program were checked by reading.

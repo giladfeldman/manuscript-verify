@@ -9,3 +9,13 @@ _dir = tempfile.TemporaryDirectory(prefix="mv-test-settings-", ignore_cleanup_er
 os.environ["MV_CONFIG"] = os.path.join(_dir.name, "config.yaml")
 with open(os.environ["MV_CONFIG"], "w", encoding="utf-8") as fh:
     fh.write("skip: [effectcheck, citelink, referencecheck]\n")
+
+import pytest   # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _stages_have_their_own_tests(request, monkeypatch):
+    """The other tests end runs that enter no stages; test_stage_gate.py covers what `delivered` then says."""
+    if "stage_gate" not in request.node.nodeid:
+        import stage_gate
+        monkeypatch.setattr(stage_gate, "verify", lambda *a: ([], False))

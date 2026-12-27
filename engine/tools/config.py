@@ -15,6 +15,7 @@ DEFAULTS = {
     "house_rules_brief": None,                   # a text file with the same rules in words, for the blind reads
     "private_folders": [],                       # folders the blind reads may never open, besides ~/.claude and ~/.codex
     "skip": [],                                   # what the user does not want: links (opening the addresses), effectcheck, citelink, referencecheck
+    "stages": None,                              # your own list of stages, added to checks/stages.yaml
     "rscript": None,                             # Rscript, when it is not on PATH (for effectcheck)
     "citelink": None,                            # folder of an installed citelink
     "referencecheck": None,                      # folder of an installed referencecheck

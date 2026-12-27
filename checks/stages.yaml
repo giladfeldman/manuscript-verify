@@ -1,0 +1,239 @@
+# The stages of a run that somebody has to do and enter: bin/stage_gate.py. In the order of work.
+# depth: from this depth on (quick < standard < deep < prepare). required: may never be "not applicable".
+# fresh: goes stale when something changes later: true = text or pictures of a copy, pictures = only the pictures, findings = the must-fix findings.
+# copies: not applicable only when the run makes no copies. probe: code looks into the Word files (decisions, drawn, swapped).
+# how / rules: what to do; a rule is a whole file, or file.md#beginning of a heading.
+# Not listed, because `open_read.py build` and `delivered` refuse without them: the reads, the item list, covered, wording, second,
+# the final list, the delivery of every correction, and the verdict.
+# Your own list (setting `stages` in config.yaml) has the same form. It adds stages, or replaces one of the same id.
+
+- id: intake
+  depth: quick
+  required: true
+  what: Inputs found and named, provenance of the analysis output classed, checksums of the authors' files
+  evidence: a note with the files, their checksums, the provenance class and what is missing
+  rules: [references/intake.md, references/mv-inputs-and-gates.md]
+- id: focal-numbers
+  depth: quick
+  what: Focal results compared with the output row, number and label
+  evidence: the comparison
+  rules: [references/numbers-trace.md]
+- id: registered-analyses
+  depth: quick
+  what: Every registered analysis is reported, or completed, or the missing input is named
+  evidence: one row for each registered analysis, with the place where it is reported
+  rules: [references/prereg.md]
+
+- id: hygiene
+  depth: deep
+  required: true
+  fresh: true
+  what: "P1: leftovers, placeholders, numbering, references to exhibits"
+  evidence: list of what was looked for and found
+  rules: [references/hygiene.md]
+- id: numbers-tables
+  depth: deep
+  required: true
+  fresh: true
+  what: "P2: every number of the text and every cell of the tables against the output, by code"
+  evidence: the comparison, with counts that add up
+  rules: [references/numbers-trace.md, references/mv-gates-completeness.md]
+- id: consistency
+  depth: deep
+  required: true
+  fresh: true
+  what: "P3: sample flow, names, versions, dates and Ns inside and across the documents"
+  evidence: table
+  rules: [references/consistency.md]
+- id: references
+  depth: deep
+  required: true
+  fresh: true
+  what: "P4: citations against the reference list, DOIs, retractions, a sample of claims"
+  evidence: output of the checks
+  rules: [references/references.md]
+- id: reply-letter
+  depth: deep
+  what: "P5: every change the reply letter claims is in the manuscript"
+  evidence: table
+  rules: [references/reply-letter.md]
+- id: target-fidelity
+  depth: deep
+  what: "P6: every statement about the original article against its pages"
+  evidence: table
+  rules: [references/target-fidelity.md]
+- id: deviations
+  depth: deep
+  what: "P7: method, analysis and exclusions against the registration; the deviations table is complete"
+  evidence: table
+  rules: [references/prereg.md]
+- id: scorecard
+  depth: deep
+  required: true
+  what: "P8: a status and evidence for each rule that applies"
+  evidence: scorecard.yaml
+  rules: [references/scorecard.md]
+- id: writing
+  depth: deep
+  required: true
+  fresh: true
+  what: "P9: the Discussion follows from the results, no claim goes beyond its evidence, limitations are named"
+  evidence: list of claims with their evidence
+  rules: [references/mv-phases.md]
+- id: refute-must
+  depth: deep
+  fresh: findings
+  what: An attempt to refute every must-fix finding, by a model that did not decide it
+  evidence: one answer for each finding, and what was done
+  rules: [references/mv-cross-model.md]
+- id: critic
+  depth: deep
+  required: true
+  fresh: true
+  what: "P10: which document, table, claim, citation or dimension did nobody verify? Each gap closed or named"
+  evidence: list of gaps with the answer
+  rules: [references/mv-gates-completeness.md]
+
+- id: base-text
+  depth: prepare
+  required: true
+  what: The text to work on chosen by comparison, and every person who contributed to it found
+  evidence: one page that says which file is the base and why, and the list of people
+  how: >-
+    Compare the versions of the paper that are in the project and write down which file is the base and why. Take the names of people from
+    the title pages, the file properties, comments and tracked changes; ask the user about everyone who is not on the author list. When the
+    paper is made from several reports, keep a table of which part comes from which report, and a list of what was left out and why.
+  rules: ["references/stage2-and-thesis-prep.md#1. Intake"]
+- id: blind-recompute
+  depth: prepare
+  what: Two analyses from the raw data, made without knowing the results or each other, compared with each other and with the paper
+  evidence: both sets of results and the comparison
+  rules: ["references/code-standard.md#Blind recompute"]
+- id: participants-and-data
+  depth: prepare
+  what: Consent, debriefing, payment, ages, identifiers and sharing, each compared with what the participants were told
+  evidence: a note with the exact wording of the survey and what the paper says
+  how: >-
+    Look up the exact wording of consent and debriefing in the survey file. Compare every sentence of the paper about ethics, consent, age,
+    payment and sharing with it. Look in every file that will be shared for platform IDs, addresses, places and free text, also in the output
+    files of statistics programs.
+  rules: ["references/stage2-and-thesis-prep.md#6. Errors in accepted text"]
+- id: front-matter
+  depth: prepare
+  required: true
+  what: Traces of course work gone, missing parts written, what belongs in the supplementary moved, abstract within the limit
+  evidence: list of the places with before and after
+  rules: ["references/stage2-and-thesis-prep.md#2. Front matter"]
+- id: journal-rules
+  depth: prepare
+  required: true
+  what: Every rule of the journal, one by one
+  evidence: a sheet with one row for each rule, its status and the place in the paper
+  how: >-
+    Open the current instructions of the journal and, for a Registered Report, the acceptance letter. Write one row for each rule: the rule,
+    met or not, where. Rules that only the authors can meet, such as a signature or a fee, go to the list for them. If no journal is
+    chosen yet, enter this stage as `notdone` and say so.
+- id: figure-choice
+  depth: prepare
+  probe: decisions
+  what: One decision for every picture of the documents, swap, delete or keep, each with its reason
+  evidence: O/FIGURES.yaml, and the table of choices
+  how: >-
+    Write O/FIGURES.yaml, a list with one entry for each picture: doc (the file name of the document), media (the name of the picture in it),
+    decision (swap, delete or keep) and reason. A new picture that replaces none gets an entry too, with decision add. A picture file that
+    stands in two places with two decisions gets one entry for each, with place 1 and place 2. A tracked change has to show the decision later; a new picture file in a folder does not count.
+  rules: ["references/figures.md#Checking the figures", "references/figures.md#Choosing a figure"]
+- id: figure-check
+  depth: prepare
+  fresh: pictures
+  probe: drawn
+  what: Values read back from each new plot and compared, with a planted error that the check finds; every picture opened
+  evidence: output of the check, also with the planted error
+  rules: ["references/figures.md#Redrawing", "references/figures.md#Checking what is DRAWN"]
+- id: figure-second-look
+  depth: prepare
+  fresh: pictures
+  probe: drawn
+  what: A second model looked at the new pictures
+  evidence: its answer and what was done
+  rules: [assets/figure-consult-brief.md]
+- id: figure-swap
+  depth: prepare
+  fresh: pictures
+  probe: swapped
+  what: New pictures stand in the copies as tracked changes, old ones as tracked deletions
+  evidence: output of the check of swap_figures.py
+  rules: ["references/figures.md#Putting new pictures", "references/figures.md#Notes, captions"]
+- id: shared-code
+  depth: prepare
+  what: Shared data without identifiers, dictionary, code and README
+  evidence: the folder
+  rules: [references/code-standard.md]
+- id: change-sample
+  depth: prepare
+  required: true
+  fresh: true
+  what: A sample of 30 wording changes with 3 planted wrong ones, judged blind by two models
+  evidence: sample, seed, key, both answers and the repairs
+  how: >-
+    Every change of a number, statistic, direction, exclusion or conclusion is checked, never sampled (stage risky-changes). From the changes of
+    wording draw 30 at random with a recorded seed; with fewer than 30, take them all. Plant 3 wrong ones among them (a meaning turned round,
+    a claim made stronger, a term exchanged) and keep the key where the judges cannot see it. Two models judge each one blind: is the new
+    wording right, against the source and the old text? A judge that misses a planted one is not good enough: ask another. Repair every
+    wrong change, look for its kind in the whole paper, and draw a new sample. For a new paper without tracked changes draw paragraphs.
+- id: clean-rerun
+  depth: prepare
+  fresh: true
+  what: Everything run again from the shared data in an empty folder, and every number of the final text compared with it
+  evidence: log and comparison
+  how: >-
+    Copy only the data and code that will be shared to an empty folder and run everything there. Then compare every number, table and figure
+    of the final documents with that output, also the ones nobody changed. A run without this comparison is half of the stage. When it goes
+    stale because the text changed, repeat the comparison.
+  rules: ["references/code-standard.md#Rules for the script", "references/code-standard.md#Rules for the data"]
+- id: final-read
+  depth: prepare
+  required: true
+  fresh: true
+  what: The accepted text read as a stranger by two models after the last change, then the letter and the summary against it
+  evidence: both answers and what was done
+  rules: ["references/stage2-and-thesis-prep.md#7. A build"]
+- id: clean-copies
+  depth: prepare
+  copies: true
+  fresh: true
+  what: Clean copies with the text of the tracked copies, without comments, leftover pictures or private links
+  evidence: the clean files and the output of the check
+  how: >-
+    Make a copy of each finished file with all changes accepted and all comments removed. Check by code: no insertions, deletions, moves or
+    comments; no picture that no page shows; no link to a private folder or an old shared document; no names in the file properties that do
+    not belong there; text and pictures equal to the tracked copy with everything accepted. Open the pages.
+- id: hand-over
+  depth: prepare
+  required: true
+  what: Summary of changes, open decisions, facts that only the authors have, drafts of letters, a note on every conclusion that changed
+  evidence: the files
+  rules: ["references/stage2-and-thesis-prep.md#9. Hand-over"]
+
+- id: risky-changes
+  depth: quick
+  fresh: true
+  what: A second model on every change of a statistic, a conclusion or an answer to a reviewer that the read findings did not cover
+  evidence: its answers and what was taken over
+  rules: [references/mv-cross-model.md]
+- id: pages
+  depth: quick
+  copies: true
+  fresh: true
+  what: The pages of each finished copy looked at as pictures
+  evidence: the pictures, or a note of what was seen page by page
+  how: >-
+    Turn each finished -AI copy into pages (assets/render_figure_pages.py, or Word or LibreOffice to PDF and then to pictures) and look at every page
+    with a change: inherited bold, colour or spacing, tables that run over the edge, pictures in the wrong place, empty headings. No check of the
+    text sees these. Not applicable only when the run makes no copies. If this computer cannot make pages, enter the stage as `notdone`.
+- id: lessons
+  depth: quick
+  required: true
+  what: Lessons of this run written down, or a note that there were none
+  evidence: the lessons file, or the note
+  rules: [references/self-learning.md]

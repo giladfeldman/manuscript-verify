@@ -15,6 +15,7 @@ house_rules: null                   # a Python file with your own wording rules
 house_rules_brief: null             # a text file with the same rules in words, for the blind reads
 private_folders: []                 # full paths of folders the blind reads may never open
 skip: []                            # what you do not want: links, effectcheck, citelink, referencecheck
+stages: null                        # your own list of stages, added to the one of the skill
 rscript: null                       # path of Rscript when it is not found by itself
 citelink: null                      # folder of citelink when you installed it yourself
 referencecheck: null                # folder of referencecheck when you installed it yourself
@@ -31,3 +32,5 @@ referencecheck: null                # folder of referencecheck when you installe
 **`private_folders`** takes full paths; `~/patients` is fine, `patients` is refused, because nobody could tell which folder it means.
 
 **`skip`** switches a program off. `links` keeps the check of how addresses are written, but no address is opened. The report still says that it did not run, but the verdict is no longer lowered for it. A program that is on but missing lowers the verdict to PARTIAL at most.
+
+**`stages`** names a YAML file in the form of [checks/stages.yaml](../checks/stages.yaml), for example with the steps that your lab always wants. It adds stages, or replaces one of the same id. A stage that is not done keeps the verdict from PASS and is named in the report.
