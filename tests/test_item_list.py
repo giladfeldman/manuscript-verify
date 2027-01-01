@@ -887,3 +887,25 @@ def test_a_whole_number_or_threshold_in_any_wording_is_looked_up(fix, quote, wan
 def test_a_public_link_this_network_hides_was_not_checked():
     said = [None, None, "not opened: osf.io is on this computer or a private network", True]
     assert I.link_state(said, "https://osf.io/abc") == "NOT FETCHED" and I.link_state(said, "http://localhost:1/x") == "not a public address"
+
+
+def test_open_changes_and_comments_of_the_authors_do_not_prove_an_edit(run):
+    """The record claims an edit. The source already had a change and a comment that names the same id; the copy adds nothing."""
+    run.start(ODDS)
+    assert run.build({"confirmed": ["R1-001"]}, DONE)[0] == 0
+    pk, files = I.documents(run.out)
+    body = [change("We recruited ", "90", "100", " people."), "The mean was 5.27 and the odds were 1.19.", "F(1, 210) = 98.31, \u03b72 = .32, 95% CI [.22, .41]."]
+
+    def commented(path, *more):
+        docx(path, *body, *more)
+        with zipfile.ZipFile(path, "a") as z:
+            z.writestr("word/comments.xml", f'<w:comments {NS}><w:comment w:id="0" w:author="A">{par("F-001-a-m1 of an earlier round")}</w:comment></w:comments>')
+        return str(path)
+    commented(os.path.join(pk, files[0]["docx"]))
+    claims = {"F-001-a-m1": {"instances": 1, "ins": 1, "del": 1}}
+    errs = I.check_copies(run.out, {commented(run.tmp / "same-AI.docx"): claims})
+    assert any("no comment in the file: F-001-a-m1" in e for e in errs), errs
+    assert any("holds no tracked change" in e for e in errs), errs
+    new = change("Added ", "1", "2", " words.").replace('w:id="1"', 'w:id="1001"').replace('w:id="2"', 'w:id="1002"')
+    errs = I.check_copies(run.out, {commented(run.tmp / "more-AI.docx", new): claims})
+    assert not any("holds no tracked change" in e for e in errs), errs

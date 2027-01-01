@@ -66,12 +66,16 @@ def media_by_rid(rels_root):
     return {r.get("Id"): r.get("Target") for r in rels_root.iter(q(REL, "Relationship")) if r.get("Type") == IMG_REL}
 
 
-def embeds(doc_root, skip):
-    """Media rIds of pictures, leaving out those inside a w:ins ('reject') or a w:del ('accept')."""
+def who(el):
+    return (el.tag, *(el.get(q(W, k)) for k in ("id", "author", "date")))
+
+
+def embeds(doc_root, skip, theirs=()):
+    """Media rIds of pictures, leaving out those inside a w:ins ('reject') or a w:del ('accept').
+    `theirs`: the changes the base file already had. Undoing our changes leaves those as they are."""
     out = []
     for blip in doc_root.iter(q(A, "blip")):
-        anc = {a.tag for a in blip.iterancestors()}
-        if q(W, skip) in anc:
+        if in_tracked(blip, skip, theirs):
             continue
         out.append(blip.get(q(R, "embed")))
     return out
@@ -110,8 +114,8 @@ def para_text(p):
     return "".join(t.text or "" for t in p.iter(q(W, "t")))
 
 
-def in_tracked(el, tag):
-    return any(a.tag == q(W, tag) for a in el.iterancestors())
+def in_tracked(el, tag, theirs=()):
+    return any(a.tag == q(W, tag) and who(a) not in theirs for a in el.iterancestors())
 
 
 def mark_para(p, tag, rev_id):
@@ -359,7 +363,8 @@ def swap(review, spec, source_root):
 
 
 def check(base, review, spec, source_root="."):
-    """reject-all keeps the base pictures in order (byte-identical); accept-all has the new ones in their place, the
+    """Open changes that the base file already had are the authors' and stay open here: "reject-all" undoes ours only.
+    reject-all keeps the base pictures in order (byte-identical); accept-all has the new ones in their place, the
     deleted ones gone and the inserted ones present once each (byte-identical to the spec's PNGs); every picture
     relationship resolves to a part; PNG has a content type; docPr ids are unique across the document, headers and
     footers; every comment id has exactly one range start, one range end and one reference; each swap sits as
@@ -374,8 +379,10 @@ def check(base, review, spec, source_root="."):
         with docxtext.open_docx(p) as z:
             return docxtext.read_part(z, "word/document.xml"), media_by_rid(docxtext.read_part(z, "word/_rels/document.xml.rels"))
     bd, bm = load(base); rd, rm = load(review)
+    theirs = {who(e) for e in bd.iter(q(W, "ins"), q(W, "del"))}
     b = [os.path.basename(bm[r]) for r in embeds(bd, "none")]
-    rej = [os.path.basename(rm[r]) for r in embeds(rd, "ins")]
+    b_acc = [os.path.basename(bm[r]) for r in embeds(bd, "del")]                      # without what the authors deleted
+    rej = [os.path.basename(rm[r]) for r in embeds(rd, "ins", theirs)]
     acc = [os.path.basename(rm[r]) for r in embeds(rd, "del")]
     swaps = [e for e in spec if action(e) == "swap"]; dels = [e for e in spec if action(e) == "delete"]
     inss = [e for e in spec if action(e) == "insert"]
@@ -385,7 +392,7 @@ def check(base, review, spec, source_root="."):
     if not spec or not b and not inss:                                               # never pass on nothing
         print(f"pictures: nothing to check (spec {len(spec)}, base pictures {len(b)})"); return 1
     ok1 = rej == b
-    ok2 = [x for x in acc if x not in inserted] == [swap_map.get(x, x) for x in b if x not in deleted] and \
+    ok2 = [x for x in acc if x not in inserted] == [swap_map.get(x, x) for x in b_acc if x not in deleted] and \
         all(acc.count(x) == 1 for x in inserted)
     with zipfile.ZipFile(base) as zb, zipfile.ZipFile(review) as zr:
         names = set(zr.namelist())
@@ -408,7 +415,7 @@ def check(base, review, spec, source_root="."):
     # A picture goes alone: a struck run with words, tabs or notes in it takes the authors' text along.
     ours = deleted | set(swap_map)
     kept = ("rPr", "drawing", "pict", "object", "lastRenderedPageBreak")
-    mixed = [r for d in rd.iter(q(W, "del")) if d.get(q(W, "author")) == AUTHOR for r in d.iter(q(W, "r"))
+    mixed = [r for d in rd.iter(q(W, "del")) if d.get(q(W, "author")) == AUTHOR and who(d) not in theirs for r in d.iter(q(W, "r"))
              if any(os.path.basename(rm.get(b.get(q(R, "embed")), "")) in ours for b in r.iter(q(A, "blip"))) and any(c.tag not in {q(W, k) for k in kept} and not str(c.tag).endswith("}AlternateContent") for c in r)]
     if mixed:
         print(f"pictures: {len(mixed)} deleted picture(s) take text or another part of the same run with them"); return 1
@@ -463,7 +470,7 @@ def check(base, review, spec, source_root="."):
     def frames(root, skip, media):
         out = []
         for blip in root.iter(q(A, "blip")):
-            if skip != "none" and in_tracked(blip, skip):
+            if in_tracked(blip, skip, theirs):
                 continue
             dr = next((a for a in blip.iterancestors() if a.tag == q(W, "drawing")), None)
             if dr is None:

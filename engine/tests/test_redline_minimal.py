@@ -238,6 +238,7 @@ def source_with_old_revision(path, where, author):
                       if where == "comment" else None))
 
 
+# "comment" is a control: that part was never read for broad edits, so those cases pass without the fix.
 STORIES = {"body": "word/document.xml", "header": "word/header1.xml",
            "footnote": "word/footnotes.xml", "comment": "word/comments.xml"}
 
@@ -289,3 +290,28 @@ def test_an_old_half_of_a_pair_is_not_judged_with_a_new_one():
         assert len(known) == 1
         assert redline.non_minimal(source, known=known) == []
     assert redline.non_minimal(source, known=set()), "the fixture is not broad"
+
+
+# ------------------------------------------- a text box that a co-author inserted
+def boxed(wrapper, words):
+    who = 'w:author="A co-author" w:date="2026-01-01T00:00:00Z"'
+    return ('<w:p><w:r><w:t>Other text.</w:t></w:r></w:p>'
+            f'<w:p><w:{wrapper} w:id="10" {who}><w:r><w:pict><v:textbox xmlns:v="urn:schemas-microsoft-com:vml">'
+            f'<w:txbxContent><w:p><w:r><w:t>{words}</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict></w:r>'
+            f'</w:{wrapper}></w:p>')
+
+
+@pytest.mark.parametrize("wrapper", ["ins", "moveTo"])
+def test_an_edit_inside_a_text_box_leaves_the_old_insertion_around_it_known(tmp_path, wrapper):
+    src = build_docx(tmp_path / "s.docx", boxed(wrapper, "The session consists of four blocks."))
+    out = str(tmp_path / "o.docx")
+    assert "preservation: OK" in run(src, edits("consists", "consisted"), out)
+    assert "consisted" in "".join(part(out, "word/document.xml").itertext())
+
+
+@pytest.mark.parametrize("wrapper", ["ins", "moveTo"])
+def test_words_lost_from_such_a_text_box_are_still_found(tmp_path, wrapper):
+    src = build_docx(tmp_path / "s.docx", boxed(wrapper, "The session consists of four blocks."))
+    bad = build_docx(tmp_path / "o.docx", boxed(wrapper, "The session consists of blocks."))
+    assert preservation.check(src, bad)
+    assert preservation.check(src, src) == []

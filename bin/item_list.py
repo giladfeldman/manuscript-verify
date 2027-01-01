@@ -1291,14 +1291,23 @@ def untracked(given, copy):
     return list((b - a).elements()) or list((a - b).elements())
 
 
-def carried(path):
-    """(the text of all comments of a Word file, does it hold a tracked change)."""
+def carried(path, source=None):
+    """(the text of the comments of a Word file, does it hold a tracked change), without those that `source`, the authors' file, already had."""
+    had = _marks(source) if source else (set(), set())
+    said, changes = _marks(path)
+    return "\n".join(c[-1] for c in said - had[0]), bool(changes - had[1])
+
+
+def _marks(path):
+    """({comments}, {tracked changes}) of a Word file, each with its id, author and date."""
     m = R.docxtext()
+    who = lambda e: tuple(e.get(W + k) for k in ("id", "author", "date"))
     with m.open_docx(path) as z:
         names = z.namelist()
-        said = "\n".join("".join(t.text or "" for t in c.iter(W + "t")) for c in m.read_part(z, "word/comments.xml").iter(W + "comment")) if "word/comments.xml" in names else ""
-        any_ = any(re.search(rb"<w:(?:ins|del|rPrChange|pPrChange|moveTo)[ >]", z.read(n)) for n in names if re.match(r"word/(?:document|footnotes|endnotes|header\d*|footer\d*)\.xml$", n))
-    return said, any_
+        said = {(*who(c), "".join(t.text or "" for t in c.iter(W + "t"))) for c in m.read_part(z, "word/comments.xml").iter(W + "comment")} if "word/comments.xml" in names else set()
+        changes = {(n, e.tag, *who(e)) for n in names if re.match(r"word/(?:document|footnotes|endnotes|header\d*|footer\d*)\.xml$", n)
+                   for e in m.read_part(z, n).iter(*(W + t for t in ("ins", "del", "rPrChange", "pPrChange", "moveTo")))}
+    return said, changes
 
 
 def not_made(final, doc, role, claims, folded, at, was, now, name):
@@ -1331,9 +1340,10 @@ def check_copies(out, copies):
     `copies`: {file: the edits its delivery record claims}; the record is only believed as far as the file bears it out."""
     errs, final = [], R.load(os.path.join(out, "FINDINGS-FINAL.yaml"))["findings"]
     pk, files = documents(out)
-    quoted, given, matched = original_prints(raw_texts(out)), {}, set()
+    quoted, given, matched, source_of = original_prints(raw_texts(out)), {}, set(), {}
     for f in files:
         if f.get("docx"):
+            source_of[f["role"]] = os.path.join(pk, f["docx"])
             given[f["role"]] = Doc(os.path.join(pk, f["docx"]), before=True).paras   # as before the authors' own open changes, which the copy keeps
     views = {}
     for c in copies:
@@ -1341,19 +1351,20 @@ def check_copies(out, copies):
             views[c] = Doc(c, before=True)
         except (zipfile.BadZipFile, KeyError):
             errs.append(f"{os.path.basename(c)}: this is not a Word file that can be read")
+    copies_of, copies = copies, list(views)
+    for f in R.state(out)["files"]:   # recognised, though not listed: a reply letter, a second supplementary
+        if f.get("docx") and f not in files:
+            source_of[f["name"]] = os.path.join(pk, f["docx"])
+            given[f["name"]] = Doc(source_of[f["name"]], before=True).paras
+    whose = {c: max(given, key=lambda r: alike(given[r], views[c].paras)) for c in copies if given}
     for c in views:
-        said, changed = carried(c)
-        claims = {k: v for k, v in copies[c].items() if v.get("instances")}
+        said, changed = carried(c, source_of.get(whose.get(c)))
+        claims = {k: v for k, v in copies_of[c].items() if v.get("instances")}
         ghosts = [k for k in claims if not re.search(r"(?<![\w-])" + re.escape(k) + r"(?![\w-])", said)]
         if ghosts:
             errs.append(f"{os.path.basename(c)}: its delivery record lists {len(ghosts)} edit(s) that have no comment in the file: {', '.join(ghosts[:10])}")
         if not changed and any(v.get("ins") or v.get("del") or v.get("fmt") for v in claims.values()):
             errs.append(f"{os.path.basename(c)}: its delivery record claims changes, but the file holds no tracked change")
-    copies_of, copies = copies, list(views)
-    for f in R.state(out)["files"]:   # recognised, though not listed: a reply letter, a second supplementary
-        if f.get("docx") and f not in files:
-            given[f["name"]] = Doc(os.path.join(pk, f["docx"]), before=True).paras
-    whose = {c: max(given, key=lambda r: alike(given[r], views[c].paras)) for c in copies if given}
     folded = R.folded(out, declared=True)   # only what `fold` accepted: it asked for a reason when code's new value is not in the text
     for c, r in whose.items():
         if alike(given[r], views[c].paras) < 0.8:

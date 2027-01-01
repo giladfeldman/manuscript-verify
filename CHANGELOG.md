@@ -5,7 +5,10 @@
 **Word files that already hold tracked changes**
 - A tracked change that was in your file before the run is no longer counted as an edit of the run. Until now, one older change that struck more words than it changed (a whole sentence replaced for one number, for example) made the last check of the copy report "NOT MINIMAL" and fail, although the new edits were right and the older change was kept as it was.
 - This holds for the text, headers, footers, footnotes and endnotes, also when the older change carries the author name this program writes. New edits are checked as strictly as before.
-- As before, a correction for a paragraph that already contains tracked changes is given as a comment that states the change, not as a tracked change.
+- As before, a correction for a paragraph with tracked insertions or deletions directly in its text is given as a comment that states the change, not as a tracked change.
+- A correction inside a text box that a co-author inserted as a tracked change no longer makes the copy fail with "PRESERVATION FAILED".
+- The last check of a copy takes only new comments and new tracked changes as proof that an edit was made. Comments and changes your file already had could hide that an edit was missing.
+- The check of replaced figures accepts pictures that stand in tracked changes of your own.
 
 ## 1.2.0
 

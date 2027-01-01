@@ -312,8 +312,19 @@ _UNRECORDED = {f"{W}pPr": {f"{W}rPr", f"{W}sectPr"},
 def _revision_key(el):
     # THE TEXT IS PART OF THE KEY: ids are only unique within one file, so another program's
     # revision may carry the same id, author and date as one of ours.
+    # BUT NOT THE TEXT OF A TEXT BOX INSIDE IT. Its paragraphs can be edited by themselves, and
+    # the insertion around the box would then no longer be recognised as the authors'.
+    # `structure` still compares that text, because a known revision is walked into.
     return (el.tag, el.get(f"{W}id"), el.get(f"{W}author"), el.get(f"{W}date"),
-            "".join(t.text or "" for t in el.iter(f"{W}t", f"{W}delText")))
+            "".join(_own_text(el)))
+
+
+def _own_text(el):
+    for k in el:
+        if k.tag in (f"{W}t", f"{W}delText"):
+            yield k.text or ""
+        elif k.tag != f"{W}txbxContent":
+            yield from _own_text(k)
 
 
 def _is_revision(el):
