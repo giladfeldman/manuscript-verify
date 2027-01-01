@@ -2,10 +2,13 @@
 import os, sys, zipfile
 
 from lxml import etree
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+import _provenance_fixture                                                   # noqa: E402
 from test_redline import build_docx, run, part, q                            # noqa: E402
+import preservation                                                         # noqa: E402
 import redline                                                              # noqa: E402
 
 
@@ -209,3 +212,80 @@ def test_the_gate_does_not_fail_a_word_that_changed_whole():
             f'<w:ins w:id="2"><w:r><w:t>{added}</w:t></w:r></w:ins></w:p>')
         assert redline.non_minimal(p) == [], \
             f"{struck!r} -> {added!r} is minimal at the token and was reported"
+
+
+# ---------------------------------------------- revisions the source document already had
+OLD, NEW = "The sample size was 10 people.", "The sample size was 20 people."
+PLAIN = ('<w:p><w:r><w:t xml:space="preserve">The session consists of four blocks.'
+         '</w:t></w:r></w:p>')
+
+
+def old_revision(author="A co-author"):
+    """A whole sentence struck to change one number, as a co-author may have left it."""
+    who = f'w:author="{author}" w:date="2026-01-01T00:00:00Z"'
+    return (f'<w:p><w:del w:id="10" {who}><w:r><w:delText>{OLD}</w:delText></w:r></w:del>'
+            f'<w:ins w:id="11" {who}><w:r><w:t>{NEW}</w:t></w:r></w:ins></w:p>')
+
+
+def source_with_old_revision(path, where, author):
+    """The same old revision in the named story; the body always has an ordinary paragraph."""
+    old = old_revision(author)
+    return build_docx(
+        path, (old if where == "body" else "") + PLAIN,
+        headers=[old] if where == "header" else None,
+        footnotes_xml=f'<w:footnote w:id="2">{old}</w:footnote>' if where == "footnote" else None,
+        comments_xml=(f'<w:comment w:id="0" w:author="A co-author">{old}</w:comment>'
+                      if where == "comment" else None))
+
+
+STORIES = {"body": "word/document.xml", "header": "word/header1.xml",
+           "footnote": "word/footnotes.xml", "comment": "word/comments.xml"}
+
+
+@pytest.mark.parametrize("author", ["A co-author", redline.AUTHOR, "1-notation"])
+@pytest.mark.parametrize("where", STORIES)
+@pytest.mark.parametrize("new_edit", [False, True], ids=["no-edit", "valid-edit"])
+def test_an_old_broad_revision_is_not_this_runs_edit(tmp_path, where, author, new_edit):
+    src = source_with_old_revision(tmp_path / "s.docx", where, author)
+    out = str(tmp_path / "o.docx")
+    stdout = run(src, edits("consists", "consisted") if new_edit else "[]\n", out,
+                 provenance=new_edit)
+    assert "NOT MINIMAL" not in stdout, stdout
+    # THE OLD REVISION IS STILL THERE, whole, and only the new edit was added.
+    story = part(out, STORIES[where])
+    kept = [e for e in story.iter(q("del"), q("ins")) if e.get(q("id")) in ("10", "11")]
+    assert ["".join(e.itertext()) for e in kept] == [OLD, NEW]
+    assert [e.get(q("author")) for e in kept] == [author, author]
+    n = sum(len(part(out, STORIES[s]).findall(".//" + q("del")))
+            for s in {"body", where, "comment"})
+    assert n == 1 + new_edit
+
+
+@pytest.mark.parametrize("where", ["body", "header", "footnote"])
+def test_a_new_broad_edit_still_fails_beside_an_old_one(tmp_path, where, monkeypatch, capsys):
+    """Same author, date and words as the old revision: only the `w:id` tells them apart."""
+    monkeypatch.setattr(redline, "edit_regions", lambda f, r: [(0, len(f), r)])
+    monkeypatch.setattr(redline.docxtext, "revision_stamp", lambda: "2026-01-01T00:00:00Z")
+    old = old_revision(author="1-notation")
+    plain = f'<w:p><w:r><w:t>{OLD}</w:t></w:r></w:p>'
+    src = build_docx(
+        tmp_path / "s.docx", old + plain if where == "body" else PLAIN,
+        headers=[old + plain] if where == "header" else None,
+        footnotes_xml=(f'<w:footnote w:id="2">{old + plain}</w:footnote>'
+                       if where == "footnote" else None))
+    spec = tmp_path / "edits.yaml"
+    spec.write_text(_provenance_fixture.with_provenance(edits(OLD, NEW), str(tmp_path)),
+                    encoding="utf-8")
+    assert redline.main(src, str(spec), str(tmp_path / "o.docx")) == 1
+    stdout = capsys.readouterr().out
+    assert "NOT MINIMAL — 1 revision(s)" in stdout, stdout
+
+
+def test_an_old_half_of_a_pair_is_not_judged_with_a_new_one():
+    """A new insertion beside an old deletion, or the reverse, is two unrelated revisions."""
+    source = etree.fromstring(f'<w:body xmlns:w="{redline.W}">{old_revision()}</w:body>')
+    for stays in ("del", "ins"):
+        known = {k for k in preservation.revisions(source) if k[0] == q(stays)}
+        assert len(known) == 1
+        assert redline.non_minimal(source, known=known) == []
+    assert redline.non_minimal(source, known=set()), "the fixture is not broad"

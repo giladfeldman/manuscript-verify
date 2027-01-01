@@ -758,7 +758,7 @@ def edit_regions(find, replace):
     return regions
 
 
-def non_minimal(root, choice_dels=()):
+def non_minimal(root, choice_dels=(), known=()):
     """[(struck, inserted, the part they SHARE)] for every revision that strikes more
     than it changes. The gate for minimal tracked changes.
 
@@ -782,6 +782,11 @@ def non_minimal(root, choice_dels=()):
     is told, and does not infer it from the markup shape (a deletion followed by two
     insertions can also come from two unrelated edits).
 
+    `known` IS THE SOURCE PART'S OWN REVISIONS (`preservation.revisions`). How broadly a
+    co-author tracked a change is not this tool's doing, so a pair with a known half is left
+    out. The identity is that set's whole key, never the author alone: a co-author may carry
+    the name this tool writes under.
+
     AND IT DOES NOT TRUST `edit_regions` TO JUDGE ITS OWN OUTPUT: its fallback returns one
     whole-span region when it fails. The shared-affix test underneath is independent of it.
     """
@@ -795,6 +800,8 @@ def non_minimal(root, choice_dels=()):
         nxt = d.getnext()
         if nxt is None or nxt.tag != q("ins"):
             continue                      # a deletion with no answer beside it
+        if known and any(preservation._revision_key(e) in known for e in (d, nxt)):
+            continue                      # the source document already had it
         struck = "".join(t.text or "" for t in d.iter(q("delText")))
         # THE FIRST INSERTION ONLY. A later `w:ins` after it belongs to whatever edit
         # wrote it; this deletion's answer is the one immediately following.
@@ -4211,7 +4218,9 @@ def main(src, edits_path, out, source_root=None, summary=False, bridge=None, ove
     # revision so the fix is one emitter, not a hunt.
     wide = []
     for name in part_names:
-        wide += non_minimal(docxtext.read_part(zc, name), choice_dels)
+        known = (preservation.revisions(docxtext.read_part(zs, name))
+                 if name in src_names else ())
+        wide += non_minimal(docxtext.read_part(zc, name), choice_dels, known)
     if wide:
         print(f"NOT MINIMAL — {len(wide)} revision(s) strike text they do not change:")
         for struck, added, kept in wide[:8]:

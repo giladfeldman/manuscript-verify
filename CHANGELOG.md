@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1
+
+**Word files that already hold tracked changes**
+- A tracked change that was in your file before the run is no longer counted as an edit of the run. Until now, one older change that struck more words than it changed (a whole sentence replaced for one number, for example) made the last check of the copy report "NOT MINIMAL" and fail, although the new edits were right and the older change was kept as it was.
+- This holds for the text, headers, footers, footnotes and endnotes, also when the older change carries the author name this program writes. New edits are checked as strictly as before.
+- As before, a correction for a paragraph that already contains tracked changes is given as a comment that states the change, not as a tracked change.
+
 ## 1.2.0
 
 **No stage of a run is left out unseen**
