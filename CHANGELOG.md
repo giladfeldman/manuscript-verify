@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.2
+
+**Replacing figures**
+- A Word file can hold several links to one picture file. When one of them was not used, replacing or deleting that figure stopped with "used 0 times". The figure is now found by the place that shows it.
+- A picture that is shown in two places is refused before anything is written, whichever links the two places use. An older kind of picture (VML) counts as a place too.
+- Limit: a figure that also has an SVG version keeps the old SVG when it is replaced. Replace such a figure by hand in Word.
+
 ## 1.2.1
 
 **Word files that already hold tracked changes**

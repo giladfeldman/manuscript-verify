@@ -19,7 +19,7 @@ import sys
 import uuid
 from pathlib import Path
 
-VERSION = "1.2.1"   # the newest version in CHANGELOG.md, which a test compares
+VERSION = "1.2.2"   # the newest version in CHANGELOG.md, which a test compares
 
 SRC = Path(__file__).resolve().parent
 NAME, MARKER = "manuscript-verify", ".manuscript-verify-install"
