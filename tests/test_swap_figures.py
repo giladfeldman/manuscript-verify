@@ -134,3 +134,70 @@ def test_a_picture_the_authors_deleted_themselves_can_be_on_the_list(tmp_path):
     e = {"id": "G-01", "action": "delete", "old_media": "image1.png", "what": "w", "evidence": "e"}
     S.swap(str(base), [e], str(tmp_path))
     assert S.check(str(base), str(base), [e], str(tmp_path)) == 0
+
+
+# ---------------------------------------------------------------- one picture file, several relationship ids
+def shared(tmp_path, *shown, ids=(1, 2), extra=""):
+    """image1.png under the relationship ids `ids`, shown once for each id in `shown`; image9.png beside it."""
+    d = tmp_path / "base.docx"
+    run = lambda n, k: S.etree.tostring(S.inline_run(f"rId{n}", 914400, 457200, k, f"p{k}", "d")).decode()
+    with zipfile.ZipFile(d, "w") as z:
+        z.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/></Types>')
+        z.writestr("word/_rels/document.xml.rels", f'<Relationships xmlns="{S.REL}"><Relationship Id="rId9" Type="{S.IMG_REL}" Target="media/image9.png"/>' + "".join(f'<Relationship Id="rId{n}" Type="{S.IMG_REL}" Target="media/image1.png"/>' for n in ids) + "</Relationships>")
+        z.writestr("word/document.xml", f'<w:document xmlns:w="{S.W}"><w:body><w:p>{run(9, 90)}</w:p>' + "".join(f"<w:p>{run(n, k)}</w:p>" for k, n in enumerate(shown, 1)) + extra + "</w:body></w:document>")
+        z.writestr("word/media/image1.png", b"old image")
+        z.writestr("word/media/image9.png", b"another image")
+    png(tmp_path / "f.png")
+    return d
+
+
+def on(act, media="image1.png"):
+    return {"id": "G-01", "action": act, "old_media": media, "new_png": "f.png", "what": "w", "evidence": "e"}
+
+
+@pytest.mark.parametrize("act", ["swap", "delete"])
+@pytest.mark.parametrize("shown, ids", [((1,), (1, 2)), ((2,), (1, 2)), ((1,), (2, 1)), ((2,), (1, 2, 3)), ((1,), (1,))])
+def test_an_unused_relationship_id_does_not_hide_the_one_picture(tmp_path, act, shown, ids):
+    base = shared(tmp_path, *shown, ids=ids)
+    copy = tmp_path / "copy.docx"
+    copy.write_bytes(base.read_bytes())
+    S.swap(str(copy), [on(act)], str(tmp_path))
+    with zipfile.ZipFile(copy) as z:
+        struck = list(S.etree.fromstring(z.read("word/document.xml")).iter(S.q(S.W, "del")))
+    assert [b.get(S.q(S.R, "embed")) for s in struck for b in s.iter(S.q(S.A, "blip"))] == [f"rId{shown[0]}"]
+    assert S.check(str(base), str(copy), [on(act)], str(tmp_path)) == 0
+
+
+@pytest.mark.parametrize("act", ["swap", "delete"])
+@pytest.mark.parametrize("shown", [(1, 2), (2, 1), (1, 1), (2, 2)])
+def test_a_picture_shown_twice_is_refused_under_any_ids(tmp_path, act, shown):
+    d = shared(tmp_path, *shown)
+    before = d.read_bytes()
+    with pytest.raises(SystemExit, match="used 2 times"):
+        S.swap(str(d), [on("swap", "image9.png") | {"id": "G-00"}, on(act)], str(tmp_path))
+    assert d.read_bytes() == before and sorted(p.name for p in tmp_path.iterdir()) == ["base.docx", "f.png"]
+
+
+def test_a_picture_that_is_in_the_file_and_shown_nowhere_is_refused(tmp_path):
+    d = shared(tmp_path)
+    before = d.read_bytes()
+    with pytest.raises(SystemExit, match="used 0 times"):
+        S.swap(str(d), [on("swap")], str(tmp_path))
+    assert d.read_bytes() == before
+
+
+OLD_KIND = f'<w:pict xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="{S.R}"><v:shape><v:imagedata r:id="rId2"/></v:shape></w:pict>'
+
+
+def test_an_older_kind_of_picture_counts_as_a_place(tmp_path):
+    d = shared(tmp_path, 1, extra=f"<w:p><w:r>{OLD_KIND}</w:r></w:p>")
+    before = d.read_bytes()
+    with pytest.raises(SystemExit, match="used 2 times"):
+        S.swap(str(d), [on("swap")], str(tmp_path))
+    assert d.read_bytes() == before
+
+
+def test_the_second_drawing_word_keeps_for_old_programs_is_no_second_place(tmp_path):
+    mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    d = shared(tmp_path, 1, extra=f'<w:p><w:r><mc:AlternateContent xmlns:mc="{mc}"><mc:Fallback>{OLD_KIND}</mc:Fallback></mc:AlternateContent></w:r></w:p>')
+    S.swap(str(d), [on("swap")], str(tmp_path))

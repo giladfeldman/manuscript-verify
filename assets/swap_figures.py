@@ -51,6 +51,8 @@ PIC = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 IMG_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+V = "urn:schemas-microsoft-com:vml"
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 q = lambda ns, t: f"{{{ns}}}{t}"
 AUTHOR, INITIALS, DATE = "1-exhibits", "1E", docxtext.revision_stamp()   # the time of the run, as redline.py
 EMU = 914400
@@ -196,7 +198,9 @@ def swap(review, spec, source_root):
         etree.SubElement(rels, q(REL, "Relationship"), Id=next(f"rId{n}" for n in range(1, len(used) + 2) if f"rId{n}" not in used), Type=IMG_REL.replace("/image", "/comments"), Target="comments.xml")
     comments = parse("word/comments.xml")
     by_rid = media_by_rid(rels)
-    rid_of = {os.path.basename(t): rid for rid, t in by_rid.items()}
+    rids_of = {}                           # one picture file can have several relationship ids, used or not
+    for rid, t in by_rid.items():
+        rids_of.setdefault(os.path.basename(t), set()).add(rid)
     ids = [int(x) for x in re.findall(rb'w:id="(\d+)"', parts["word/document.xml"])]
     ids += [int(x) for x in re.findall(rb'w:id="(\d+)"', parts["word/comments.xml"])]
     next_id = max(ids, default=0) + 1
@@ -249,18 +253,20 @@ def swap(review, spec, source_root):
         etree.SubElement(rels, q(REL, "Relationship"), Id=rid, Type=IMG_REL, Target=f"media/{name}")
         return rid, name, png_size(data)
 
-    def old_run_of(e):
-        rid = rid_of.get(e["old_media"])
-        if rid is None:
+    def old_picture_of(e):
+        """The run and the blip of the one place that shows this file, under whichever of its relationship ids. An older
+        kind of picture (v:imagedata) counts as a place too, unless it is the second drawing Word keeps for old programs."""
+        rids = rids_of.get(e["old_media"])
+        if not rids:
             raise SystemExit(f"{e['id']}: no picture {e['old_media']} in {review}")
-        blips = [b for b in doc.iter(q(A, "blip")) if b.get(q(R, "embed")) == rid]
-        if len(blips) != 1:
-            raise SystemExit(f"{e['id']}: {e['old_media']} is used {len(blips)} times; expected once")
-        return next(a for a in blips[0].iterancestors() if a.tag == q(W, "r"))
+        blips = [b for b in doc.iter(q(A, "blip")) if b.get(q(R, "embed")) in rids]
+        old_kind = [v for v in doc.iter(q(V, "imagedata")) if v.get(q(R, "id")) in rids and not any(a.tag == q(MC, "Fallback") for a in v.iterancestors())]
+        if len(blips) != 1 or old_kind:
+            raise SystemExit(f"{e['id']}: {e['old_media']} is used {len(blips) + len(old_kind)} times; expected once, as a picture this program can change")
+        return next(a for a in blips[0].iterancestors() if a.tag == q(W, "r")), blips[0]
 
-    def alone(run, e):
+    def alone(run, blip, e):
         """The run with the picture and nothing else: text, tabs, notes and other pictures of the same run move into runs beside it, with its format."""
-        blip = next(b for b in run.iter(q(A, "blip")) if b.get(q(R, "embed")) == rid_of[e["old_media"]])
         child = next(a for a in blip.iterancestors() if a.getparent() is run)
         if any((t.text or "").strip() for t in child.iter(q(W, "t"))) or len(list(child.iter(q(A, "blip")))) > 1:
             raise SystemExit(f"{e['id']}: {e['old_media']} is grouped with text or with another picture; change it by hand in Word")
@@ -280,10 +286,10 @@ def swap(review, spec, source_root):
     for e in spec:
         act = action(e)
         if act == "swap":
-            old_run = old_run_of(e)
+            old_run, blip = old_picture_of(e)
             if in_tracked(old_run, "ins") or in_tracked(old_run, "del"):
                 raise SystemExit(f"{e['id']}: picture is already inside a tracked change")
-            old_run = alone(old_run, e)
+            old_run = alone(old_run, blip, e)
             new_rid, name, (wpx, hpx) = add_png(e)
             # new run: same picture frame, new image; width kept, height from the new aspect ratio
             new_run = copy.deepcopy(old_run)
@@ -313,13 +319,13 @@ def swap(review, spec, source_root):
                 add_note(next(a for a in ins.iterancestors() if a.tag == q(W, "p")), e)
             print(f"   {e['id']}: {e['old_media']} -> {name} ({wpx}x{hpx} px, {cx / EMU:.2f} x {cy / EMU:.2f} in)")
         elif act == "delete":
-            old_run = old_run_of(e)
+            old_run, blip = old_picture_of(e)
             if in_tracked(old_run, "ins"):
                 raise SystemExit(f"{e['id']}: picture to delete sits inside a tracked insertion")
             if in_tracked(old_run, "del"):                              # redline's block deletion already covers it
                 print(f"   {e['id']}: {e['old_media']} already deleted with its caption and note (redline block)")
                 continue
-            old_run = alone(old_run, e)
+            old_run = alone(old_run, blip, e)
             parent = old_run.getparent(); pos = parent.index(old_run)
             dl = tracked("del"); parent.remove(old_run); dl.append(old_run)
             cid = comment([f"[{AUTHOR} | TIER 2 | {e['id']}] {e['what']}", f"CHANGE: figure {e['old_media']} deleted",
@@ -419,10 +425,10 @@ def check(base, review, spec, source_root="."):
              if any(os.path.basename(rm.get(b.get(q(R, "embed")), "")) in ours for b in r.iter(q(A, "blip"))) and any(c.tag not in {q(W, k) for k in kept} and not str(c.tag).endswith("}AlternateContent") for c in r)]
     if mixed:
         print(f"pictures: {len(mixed)} deleted picture(s) take text or another part of the same run with them"); return 1
-    rid_new = {os.path.basename(t): r for r, t in rm.items()}
+    shows = lambda name: [x for x in rd.iter(q(A, "blip")) if os.path.basename(rm.get(x.get(q(R, "embed"))) or "") == name]   # under any relationship id
     ok9 = ok10 = ok12 = ok13 = True
     for e in new_entries:
-        blips = [x for x in rd.iter(q(A, "blip")) if x.get(q(R, "embed")) == rid_new.get(media_name(e))]
+        blips = shows(media_name(e))
         if len(blips) != 1:
             ok9 = ok10 = False; continue
         ins = next((a for a in blips[0].iterancestors() if a.tag == q(W, "ins")), None)
@@ -485,10 +491,9 @@ def check(base, review, spec, source_root="."):
                         [(c.tag.split("}")[1], dict(c.attrib)) for c in xf] if xf is not None else []))
         return out
     ok14 = frames(rd, "ins", rm) == frames(bd, "none", bm)
-    rid_old = {os.path.basename(t): r for r, t in rm.items()}
     ok11 = True                                                 # every picture to delete is inside a w:del
     for e in dels:
-        blips = [x for x in rd.iter(q(A, "blip")) if x.get(q(R, "embed")) == rid_old.get(e["old_media"])]
+        blips = shows(e["old_media"])
         ok11 = ok11 and len(blips) == 1 and in_tracked(blips[0], "del")
     print(f"pictures: reject-all == base: {ok1} ({len(rej)}); accept-all == base with {len(swaps)} swapped, "
           f"{len(dels)} deleted, {len(inss)} inserted: {ok2} ({len(acc)}); "
